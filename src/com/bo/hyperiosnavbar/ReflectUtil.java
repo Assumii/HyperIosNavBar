@@ -1,5 +1,6 @@
 package com.bo.hyperiosnavbar;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
@@ -8,6 +9,12 @@ final class ReflectUtil {
 
     static Class<?> loadClass(ClassLoader cl, String name) throws ClassNotFoundException {
         return Class.forName(name, false, cl);
+    }
+
+    static Constructor<?> findConstructor(Class<?> cls, Class<?>... params) throws NoSuchMethodException {
+        Constructor<?> c = cls.getDeclaredConstructor(params);
+        c.setAccessible(true);
+        return c;
     }
 
     static Field findField(Class<?> cls, String name) throws NoSuchFieldException {

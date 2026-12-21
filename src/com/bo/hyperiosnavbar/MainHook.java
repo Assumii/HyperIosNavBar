@@ -1,22 +1,20 @@
 package com.bo.hyperiosnavbar;
 
-import android.content.Context;
-import android.content.pm.ApplicationInfo;
-import android.content.pm.PackageManager;
-import android.os.Binder;
-import android.os.Bundle;
+import android.graphics.Insets;
+import android.graphics.Rect;
 import android.os.IBinder;
 import android.util.Log;
 import android.view.SurfaceControl;
+import android.view.WindowManager;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
-import java.util.Map;
 
 public final class MainHook extends XposedModule {
     private static final String TAG = "HyperIosNavBar";
@@ -31,22 +29,18 @@ public final class MainHook extends XposedModule {
     private static final int STATE_STARTED = 1;
     private static final int STATE_PLAYING = 2;
 
-    // Android 15+ CompatChange ID: PhoneWindow.ENFORCE_EDGE_TO_EDGE
-    private static final long CHANGE_ENFORCE_EDGE_TO_EDGE = 309578419L;
-
-    // PackageManager.MATCH_ANY_USER (supports dual apps / work profiles)
-    private static final int MATCH_ANY_USER = 0x00400000;
-    private static final int PER_USER_RANGE = 100000;
-    private static final int FIRST_APPLICATION_UID = 10000;
+    // WindowManager.LayoutParams window type ranges & WindowInsets.Type / InsetsSource flags
+    private static final int FIRST_APPLICATION_WINDOW = 1;
+    private static final int LAST_SUB_WINDOW = 1999;
+    private static final int NAV_BAR_OPACITY_FORCE_TRANSPARENT = 2;
+    private static final int INSETS_TYPE_NAVIGATION_BARS = 1 << 1;
+    private static final int INSETS_FLAG_SUPPRESS_SCRIM = 1;
+    private static final int INSETS_FLAG_FORCE_CONSUMING = 4;
 
     // Tristate for NavigationBar0 WindowToken alpha managed by this module
     private static final int NAV_ALPHA_UNKNOWN = -1;
     private static final int NAV_ALPHA_VISIBLE = 0;
     private static final int NAV_ALPHA_HIDDEN = 1;
-
-    // Default NBI wildcard rule: auto 3-way engine (mode=-1, sf=0) + block app forcing bar back to black
-    private static final String DEFAULT_NBI_ACTIVITY_RULES =
-            "{\"*\":{\"mode\":-1,\"sf_sampling_mode\":0,\"appNavColorDisabled\":1}}";
 
     private volatile ClassLoader mSystemClassLoader;
     private volatile WeakReference<Object> mAttachedOwner = new WeakReference<>(null);
@@ -56,6 +50,7 @@ public final class MainHook extends XposedModule {
     private Field fDpNavigationBar;
     private Field fDpFocusedWindow;
     private Field fDpSystemUiControllingWindow;
+    private Field fDpNavBarOpacityMode;
     private Field fTransFlags;
     private Field fTransRecentsDisplayId;
     private Field fTransController;
@@ -67,6 +62,9 @@ public final class MainHook extends XposedModule {
     private Field fTcAtm;
     private Field fAtmRootWindowContainer;
     private Field fWsToken;
+    private Field fWsAttrs;
+    private Field fWsIsImWindow;
+    private Field fWtWindowType;
     private Field fWcDisplayContent;
     private Field fWcTransitionController;
     private Field fDcWmService;
@@ -79,6 +77,7 @@ public final class MainHook extends XposedModule {
     private Method mDcGetPendingTransaction;
     private Method mDpShouldAttachNavBar;
     private Method mDpGetNavigationBar;
+    private Method mDpHasSideGestures;
     private Method mRwcGetDisplayContent;
     private Method mWmsScheduleAnimationLocked;
     private Method mWsIsActivityTypeHome;
@@ -92,7 +91,7 @@ public final class MainHook extends XposedModule {
     private Method mWcInMultiWindowMode;
     private Method mWcGetSurfaceControl;
     private Method mWcAsTask;
-    private Method mTaskIsActivityTypeHomeOrRecents;
+    private Method mWcIsActivityTypeHomeOrRecents;
     private Method mTaskIsVisibleRequested;
     private Method mImeIsVisible;
     private Method mImeGetSurfaceControl;
@@ -109,10 +108,24 @@ public final class MainHook extends XposedModule {
     private Method mScTxSetRelativeLayer;
     private Method mScTxSetAlpha;
 
-    // Cached reflection handles for MiuiNBIController & CompatChange
-    private Field fNbiRules;
-    private Field fNbiContext;
-    private Method mCompatChangeGetId;
+    // Cached reflection handles for universal InsetsPolicy / InsetsState / InsetsSource immersion
+    private Field fIpDisplayContent;
+    private Field fIpPolicy;
+    private Field fSrcInsetsBoundingRects;
+    private Constructor<?> cInsetsStateCopy;
+    private Constructor<?> cInsetsSourceCopy;
+    private Method mIsSourceSize;
+    private Method mIsSourceAt;
+    private Method mIsAddSource;
+    private Method mSrcGetType;
+    private Method mSrcGetFrame;
+    private Method mSrcGetVisibleFrame;
+    private Method mSrcGetAttachedInsets;
+    private Method mSrcSetFrame;
+    private Method mSrcSetVisibleFrame;
+    private Method mSrcSetAttachedInsets;
+    private Method mSrcSetBoundingRects;
+    private Method mSrcSetFlags;
 
     public MainHook() {
         super();
@@ -120,7 +133,7 @@ public final class MainHook extends XposedModule {
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
-        info("module loaded: v1.1.0 process=" + param.getProcessName()
+        info("module loaded: v1.2.0 process=" + param.getProcessName()
                 + " systemServer=" + param.isSystemServer()
                 + " api=" + getApiVersion()
                 + " fw=" + getFrameworkName() + " " + getFrameworkVersion());
@@ -130,7 +143,7 @@ public final class MainHook extends XposedModule {
     public void onSystemServerStarting(SystemServerStartingParam param) {
         ClassLoader cl = param.getClassLoader();
         mSystemClassLoader = cl;
-        info("onSystemServerStarting: installing hooks (v1.1.0)");
+        info("onSystemServerStarting: installing hooks (v1.2.0)");
         installAllHooks(cl);
     }
 
@@ -143,7 +156,7 @@ public final class MainHook extends XposedModule {
 
     @Override
     public void onHotReloaded(HotReloadedParam param) {
-        info("onHotReloaded: v1.1.0 process=" + param.getProcessName());
+        info("onHotReloaded: v1.2.0 process=" + param.getProcessName());
         ClassLoader cl = null;
         Object saved = param.getSavedInstanceState();
         if (saved instanceof ClassLoader) {
@@ -179,9 +192,8 @@ public final class MainHook extends XposedModule {
             if (hookLaunchAttachNavBar(cl)) ok++;
             if (hookHomeHandleVisibility(cl)) ok++;
             if (hookRestoreNavBarWithoutFade(cl)) ok++;
+            ok += hookUniversalImmersiveNavBarInsets(cl);
         }
-        if (hookDefaultThirdPartyNbi(cl)) ok++;
-        if (hookDisableForcedEdgeToEdgeForThirdParty(cl)) ok++;
         info("hook installation finished: " + ok + "/6 active");
     }
 
@@ -208,6 +220,7 @@ public final class MainHook extends XposedModule {
             fDpNavigationBar = ReflectUtil.findField(clsDisplayPolicy, "mNavigationBar");
             fDpFocusedWindow = ReflectUtil.findField(clsDisplayPolicy, "mFocusedWindow");
             fDpSystemUiControllingWindow = ReflectUtil.findField(clsDisplayPolicy, "mSystemUiControllingWindow");
+            fDpNavBarOpacityMode = ReflectUtil.findField(clsDisplayPolicy, "mNavBarOpacityMode");
             fTransFlags = ReflectUtil.findField(clsTransition, "mFlags");
             fTransRecentsDisplayId = ReflectUtil.findField(clsTransition, "mRecentsDisplayId");
             fTransController = ReflectUtil.findField(clsTransition, "mController");
@@ -219,6 +232,9 @@ public final class MainHook extends XposedModule {
             fTcAtm = ReflectUtil.findField(clsTransitionController, "mAtm");
             fAtmRootWindowContainer = ReflectUtil.findField(clsAtm, "mRootWindowContainer");
             fWsToken = ReflectUtil.findField(clsWindowState, "mToken");
+            fWsAttrs = ReflectUtil.findField(clsWindowState, "mAttrs");
+            fWsIsImWindow = ReflectUtil.findField(clsWindowState, "mIsImWindow");
+            fWtWindowType = ReflectUtil.findField(clsWindowToken, "windowType");
             fWcDisplayContent = ReflectUtil.findField(clsWindowContainer, "mDisplayContent");
             fWcTransitionController = ReflectUtil.findField(clsWindowContainer, "mTransitionController");
             fDcWmService = ReflectUtil.findField(clsDisplayContent, "mWmService");
@@ -231,6 +247,7 @@ public final class MainHook extends XposedModule {
             mDcGetPendingTransaction = ReflectUtil.findMethod(clsDisplayContent, "getPendingTransaction");
             mDpShouldAttachNavBar = ReflectUtil.findMethod(clsDisplayPolicy, "shouldAttachNavBarToAppDuringTransition");
             mDpGetNavigationBar = ReflectUtil.findMethod(clsDisplayPolicy, "getNavigationBar");
+            mDpHasSideGestures = ReflectUtil.findMethod(clsDisplayPolicy, "hasSideGestures");
             mRwcGetDisplayContent = ReflectUtil.findMethod(clsRwc, "getDisplayContent", int.class);
             mWmsScheduleAnimationLocked = ReflectUtil.findMethod(clsWms, "scheduleAnimationLocked");
             mWsIsActivityTypeHome = ReflectUtil.findMethod(clsWindowState, "isActivityTypeHome");
@@ -244,7 +261,7 @@ public final class MainHook extends XposedModule {
             mWcInMultiWindowMode = ReflectUtil.findMethod(clsWindowContainer, "inMultiWindowMode");
             mWcGetSurfaceControl = ReflectUtil.findMethod(clsWindowContainer, "getSurfaceControl");
             mWcAsTask = ReflectUtil.findMethod(clsWindowContainer, "asTask");
-            mTaskIsActivityTypeHomeOrRecents = ReflectUtil.findMethod(clsTask, "isActivityTypeHomeOrRecents");
+            mWcIsActivityTypeHomeOrRecents = ReflectUtil.findMethod(clsWindowContainer, "isActivityTypeHomeOrRecents");
             mTaskIsVisibleRequested = ReflectUtil.findMethod(clsTask, "isVisibleRequested");
             mImeIsVisible = ReflectUtil.findMethod(clsImeContainer, "isVisible");
             mImeGetSurfaceControl = ReflectUtil.findMethod(clsImeContainer, "getSurfaceControl");
@@ -625,7 +642,7 @@ public final class MainHook extends XposedModule {
                 Object container = ReflectUtil.getObject(fChangeInfoContainer, ci);
                 if (container == null) continue;
                 Object task = mWcAsTask.invoke(container);
-                if (task != null && Boolean.TRUE.equals(mTaskIsActivityTypeHomeOrRecents.invoke(task))) {
+                if (task != null && Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(task))) {
                     // Exact match to AOSP Transition.legacyRestoreNavigationBarFromApp:
                     // true when returning to Home/Recents, false when launching/returning to an App.
                     return Boolean.TRUE.equals(mTaskIsVisibleRequested.invoke(task));
@@ -644,132 +661,182 @@ public final class MainHook extends XposedModule {
         return false;
     }
 
-    // Hook 4: Enable HyperOS NBI immersion by default for unlisted third-party apps
-    private boolean hookDefaultThirdPartyNbi(ClassLoader cl) {
+    // Hooks 4A & 4B: App-agnostic universal immersive gesture bar at the InsetsPolicy layer.
+    // Strips TYPE_NAVIGATION_BARS inset frame/attachedInsets for ALL application windows (1..1999,
+    // excluding Home/Recents, IME, and SystemUI >=2000) when in gesture navigation mode.
+    // No per-app detection, no whitelist, no targetSdk hacks: every app renders edge-to-edge behind
+    // the gesture pill while IME, Launcher dock, SystemUI, and gesture zones stay untouched.
+    private int hookUniversalImmersiveNavBarInsets(ClassLoader cl) {
+        int installed = 0;
         try {
-            Class<?> clsNbi = ReflectUtil.loadClass(cl, "com.android.nbi.MiuiNBIController");
-            fNbiRules = ReflectUtil.findField(clsNbi, "mNBIRules");
-            fNbiContext = ReflectUtil.findField(clsNbi, "mContext");
+            Class<?> clsInsetsPolicy = ReflectUtil.loadClass(cl, "com.android.server.wm.InsetsPolicy");
+            Class<?> clsWindowState = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowState");
+            Class<?> clsWindowToken = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowToken");
+            Class<?> clsInsetsState = ReflectUtil.loadClass(cl, "android.view.InsetsState");
+            Class<?> clsInsetsSource = ReflectUtil.loadClass(cl, "android.view.InsetsSource");
 
-            Method mGetRules = ReflectUtil.findMethod(clsNbi, "getSystemNBIRules", String.class);
-            Method mIsEnable = ReflectUtil.findMethod(clsNbi, "isEnableNavigationBarImmersive", String.class);
+            fIpDisplayContent = ReflectUtil.findField(clsInsetsPolicy, "mDisplayContent");
+            fIpPolicy = ReflectUtil.findField(clsInsetsPolicy, "mPolicy");
 
-            hook(mGetRules)
-                    .setId("nbi_default_rules")
+            cInsetsStateCopy = ReflectUtil.findConstructor(clsInsetsState, clsInsetsState);
+            cInsetsSourceCopy = ReflectUtil.findConstructor(clsInsetsSource, clsInsetsSource);
+
+            mIsSourceSize = ReflectUtil.findMethod(clsInsetsState, "sourceSize");
+            mIsSourceAt = ReflectUtil.findMethod(clsInsetsState, "sourceAt", int.class);
+            mIsAddSource = ReflectUtil.findMethod(clsInsetsState, "addSource", clsInsetsSource);
+
+            mSrcGetType = ReflectUtil.findMethod(clsInsetsSource, "getType");
+            mSrcGetFrame = ReflectUtil.findMethod(clsInsetsSource, "getFrame");
+            mSrcGetVisibleFrame = ReflectUtil.findMethod(clsInsetsSource, "getVisibleFrame");
+            mSrcSetFrame = ReflectUtil.findMethod(clsInsetsSource, "setFrame",
+                    int.class, int.class, int.class, int.class);
+            mSrcSetVisibleFrame = ReflectUtil.findMethod(clsInsetsSource, "setVisibleFrame", Rect.class);
+
+            // Android 17+ optional APIs on InsetsSource (gracefully resolved if present)
+            try {
+                mSrcGetAttachedInsets = ReflectUtil.findMethod(clsInsetsSource, "getAttachedInsets");
+                mSrcSetAttachedInsets = ReflectUtil.findMethod(clsInsetsSource, "setAttachedInsets", Insets.class);
+            } catch (NoSuchMethodException ignored) {
+                mSrcGetAttachedInsets = null;
+                mSrcSetAttachedInsets = null;
+            }
+            try {
+                mSrcSetBoundingRects = ReflectUtil.findMethod(clsInsetsSource, "setBoundingRects", Rect[].class);
+            } catch (NoSuchMethodException ignored) {
+                mSrcSetBoundingRects = null;
+            }
+            try {
+                fSrcInsetsBoundingRects = ReflectUtil.findField(clsInsetsSource, "mInsetsBoundingRects");
+            } catch (NoSuchFieldException ignored) {
+                fSrcInsetsBoundingRects = null;
+            }
+            try {
+                mSrcSetFlags = ReflectUtil.findMethod(clsInsetsSource, "setFlags", int.class, int.class);
+            } catch (NoSuchMethodException ignored) {
+                mSrcSetFlags = null;
+            }
+
+            Method mAdjustForWindow = ReflectUtil.findMethod(
+                    clsInsetsPolicy, "adjustInsetsForWindow", clsWindowState, clsInsetsState, boolean.class);
+            hook(mAdjustForWindow)
+                    .setId("universal_immersive_insets_window")
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        Object orig = chain.proceed();
+                        Object result = chain.proceed();
+                        if (result == null) return null;
                         try {
-                            Object controller = chain.getThisObject();
-                            String pkgName = (String) chain.getArg(0);
-                            if (shouldDefaultEnableNbi(controller, pkgName)) {
-                                Bundle bundle = new Bundle();
-                                bundle.putBoolean("enable", true);
-                                bundle.putString("versionCode", "");
-                                bundle.putString("activityRules", DEFAULT_NBI_ACTIVITY_RULES);
-                                return bundle;
+                            Object policy = chain.getThisObject();
+                            Object targetWin = chain.getArg(0);
+                            if (shouldStripNavBarInsetsForWindow(policy, targetWin)) {
+                                return stripNavBarInsets(result, true);
                             }
                         } catch (Throwable t) {
-                            warn("nbi_default_rules error: " + t.getMessage());
+                            warn("universal_immersive_insets_window error: " + t.getMessage());
                         }
-                        return orig;
+                        return result;
                     });
+            info("hook installed: InsetsPolicy.adjustInsetsForWindow (universal immersive)");
+            installed++;
 
-            hook(mIsEnable)
-                    .setId("nbi_default_enable")
+            Method mGetForMetrics = ReflectUtil.findMethod(
+                    clsInsetsPolicy, "getInsetsForWindowMetrics", clsWindowToken, clsInsetsState);
+            hook(mGetForMetrics)
+                    .setId("universal_immersive_insets_metrics")
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        Object orig = chain.proceed();
+                        Object res = chain.proceed();
                         try {
-                            Object controller = chain.getThisObject();
-                            String pkgName = (String) chain.getArg(0);
-                            if (shouldDefaultEnableNbi(controller, pkgName)) {
-                                return Boolean.TRUE;
+                            Object policy = chain.getThisObject();
+                            Object token = chain.getArg(0);
+                            Object outState = chain.getArg(1);
+                            if (outState != null && shouldStripNavBarInsetsForToken(policy, token)) {
+                                stripNavBarInsets(outState, false);
                             }
                         } catch (Throwable t) {
-                            warn("nbi_default_enable error: " + t.getMessage());
+                            warn("universal_immersive_insets_metrics error: " + t.getMessage());
                         }
-                        return orig;
+                        return res;
                     });
-
-            info("hook installed: MiuiNBIController (default third-party NBI)");
-            return true;
+            info("hook installed: InsetsPolicy.getInsetsForWindowMetrics (universal immersive)");
+            installed++;
         } catch (Throwable t) {
-            error("hookDefaultThirdPartyNbi failed", t);
-            return false;
+            error("hookUniversalImmersiveNavBarInsets failed", t);
         }
+        return installed;
     }
 
-    // Hook 5: Disable Android 15+ forced ENFORCE_EDGE_TO_EDGE (309578419) for third-party apps
-    // so DecorViewImmersiveImpl does not bail out on targetSdk>=35 apps (e.g. NGA) and HyperOS
-    // native 3-way NBI engine handles them. Apps that genuinely call enableEdgeToEdge() keep E2E.
-    private boolean hookDisableForcedEdgeToEdgeForThirdParty(ClassLoader cl) {
-        try {
-            Class<?> clsCompatChange = ReflectUtil.loadClass(cl, "com.android.server.compat.CompatChange");
-            Class<?> clsClassifier = ReflectUtil.loadClass(cl, "com.android.internal.compat.AndroidBuildClassifier");
-            mCompatChangeGetId = ReflectUtil.findMethod(clsCompatChange, "getId");
-            Method target = ReflectUtil.findMethod(clsCompatChange, "isEnabled", ApplicationInfo.class, clsClassifier);
-
-            hook(target)
-                    .setId("disable_forced_e2e_third_party")
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        try {
-                            Object change = chain.getThisObject();
-                            if (change != null) {
-                                long id = (Long) mCompatChangeGetId.invoke(change);
-                                if (id == CHANGE_ENFORCE_EDGE_TO_EDGE) {
-                                    Object arg0 = chain.getArg(0);
-                                    if (arg0 instanceof ApplicationInfo && isThirdPartyApp((ApplicationInfo) arg0)) {
-                                        return Boolean.FALSE;
-                                    }
-                                }
-                            }
-                        } catch (Throwable t) {
-                            warn("disable_forced_e2e_third_party error: " + t.getMessage());
-                        }
-                        return chain.proceed();
-                    });
-            info("hook installed: CompatChange.isEnabled (disable forced E2E 309578419 for 3rd-party apps)");
+    private boolean isGestureNavOnDefaultDisplay(Object insetsPolicy) throws Throwable {
+        if (insetsPolicy == null) return false;
+        Object dc = ReflectUtil.getObject(fIpDisplayContent, insetsPolicy);
+        if (dc == null || !ReflectUtil.getBoolean(fDcIsDefaultDisplay, dc)) return false;
+        Object dp = ReflectUtil.getObject(fIpPolicy, insetsPolicy);
+        if (dp == null) return false;
+        if (ReflectUtil.getInt(fDpNavBarOpacityMode, dp) == NAV_BAR_OPACITY_FORCE_TRANSPARENT) {
             return true;
-        } catch (Throwable t) {
-            error("hookDisableForcedEdgeToEdgeForThirdParty failed", t);
-            return false;
         }
+        return Boolean.TRUE.equals(mDpHasSideGestures.invoke(dp));
     }
 
-    private boolean shouldDefaultEnableNbi(Object controller, String pkgName) throws Throwable {
-        if (controller == null || pkgName == null || pkgName.isEmpty()) return false;
-        Map<?, ?> rules = (Map<?, ?>) ReflectUtil.getObject(fNbiRules, controller);
-        if (rules != null && rules.containsKey(pkgName)) {
-            // Respect explicit Xiaomi rules, official blacklists, and manual shell overrides
-            return false;
-        }
-        Context ctx = (Context) ReflectUtil.getObject(fNbiContext, controller);
-        if (ctx == null) return false;
-        PackageManager pm = ctx.getPackageManager();
-        if (pm == null) return false;
-
-        long token = Binder.clearCallingIdentity();
-        try {
-            ApplicationInfo ai = pm.getApplicationInfo(pkgName, MATCH_ANY_USER);
-            return isThirdPartyApp(ai);
-        } catch (PackageManager.NameNotFoundException ignored) {
-            return false;
-        } finally {
-            Binder.restoreCallingIdentity(token);
-        }
+    private boolean shouldStripNavBarInsetsForWindow(Object insetsPolicy, Object targetWin) throws Throwable {
+        if (targetWin == null || !isGestureNavOnDefaultDisplay(insetsPolicy)) return false;
+        if (ReflectUtil.getBoolean(fWsIsImWindow, targetWin)) return false;
+        WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) ReflectUtil.getObject(fWsAttrs, targetWin);
+        if (attrs == null) return false;
+        int type = attrs.type;
+        if (type < FIRST_APPLICATION_WINDOW || type > LAST_SUB_WINDOW) return false;
+        return !Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(targetWin));
     }
 
-    private static boolean isThirdPartyApp(ApplicationInfo ai) {
-        if (ai == null) return false;
-        if (ai.packageName == null || "android".equals(ai.packageName)) return false;
-        boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
-                || (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
-        if (isSystem) return false;
-        if (ai.uid <= 0) return true;
-        int appId = ai.uid % PER_USER_RANGE;
-        return appId >= FIRST_APPLICATION_UID;
+    private boolean shouldStripNavBarInsetsForToken(Object insetsPolicy, Object token) throws Throwable {
+        if (token == null || !isGestureNavOnDefaultDisplay(insetsPolicy)) return false;
+        int windowType = ReflectUtil.getInt(fWtWindowType, token);
+        if (windowType < FIRST_APPLICATION_WINDOW || windowType > LAST_SUB_WINDOW) return false;
+        return !Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(token));
+    }
+
+    private Object stripNavBarInsets(Object state, boolean cloneStateBeforeMutate) throws Throwable {
+        int size = (Integer) mIsSourceSize.invoke(state);
+        if (size <= 0) return state;
+
+        Object out = state;
+        boolean stateCloned = !cloneStateBeforeMutate;
+        for (int i = size - 1; i >= 0; i--) {
+            Object src = mIsSourceAt.invoke(out, i);
+            if (src == null) continue;
+            int type = (Integer) mSrcGetType.invoke(src);
+            if (type != INSETS_TYPE_NAVIGATION_BARS) continue;
+
+            Rect frame = (Rect) mSrcGetFrame.invoke(src);
+            Rect visFrame = (Rect) mSrcGetVisibleFrame.invoke(src);
+            Object attached = mSrcGetAttachedInsets != null ? mSrcGetAttachedInsets.invoke(src) : null;
+            boolean alreadyZero = (frame == null || frame.isEmpty())
+                    && (visFrame == null || visFrame.isEmpty())
+                    && (attached == null || Insets.NONE.equals(attached));
+            if (alreadyZero) continue;
+
+            if (!stateCloned) {
+                out = cInsetsStateCopy.newInstance(out);
+                stateCloned = true;
+            }
+            Object copy = cInsetsSourceCopy.newInstance(src);
+            mSrcSetFrame.invoke(copy, 0, 0, 0, 0);
+            mSrcSetVisibleFrame.invoke(copy, (Object) null);
+            if (mSrcSetAttachedInsets != null) {
+                mSrcSetAttachedInsets.invoke(copy, (Object) null);
+            }
+            if (mSrcSetBoundingRects != null) {
+                mSrcSetBoundingRects.invoke(copy, (Object) null);
+            }
+            if (fSrcInsetsBoundingRects != null) {
+                fSrcInsetsBoundingRects.set(copy, null);
+            }
+            if (mSrcSetFlags != null) {
+                mSrcSetFlags.invoke(copy, INSETS_FLAG_SUPPRESS_SCRIM,
+                        INSETS_FLAG_SUPPRESS_SCRIM | INSETS_FLAG_FORCE_CONSUMING);
+            }
+            mIsAddSource.invoke(out, copy);
+        }
+        return out;
     }
 
     private void info(String msg) {

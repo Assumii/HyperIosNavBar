@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">HyperIosNavBar</string>
-    <string name="xposed_desc">HyperOS 4 iOS-style gesture pill follow, instant launch attach, hide on Home, and default third-party NBI immersion</string>
+    <string name="xposed_desc">HyperOS 4 iOS-style gesture pill follow, instant launch attach, hide on Home, and universal app-agnostic immersive gesture bar</string>
 </resources>

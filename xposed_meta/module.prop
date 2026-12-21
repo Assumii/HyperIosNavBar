@@ -1,9 +1,9 @@
 id=com.bo.hyperiosnavbar
 name=HyperIosNavBar
-version=1.1.0
-versionCode=2
+version=1.2.0
+versionCode=3
 author=Bo
-description=HyperOS 4 iOS-style gesture pill follow, instant launch attach, hide on Home, and default third-party NBI immersion
+description=HyperOS 4 iOS-style gesture pill follow, instant launch attach, hide on Home, and universal app-agnostic immersive gesture bar
 minApiVersion=101
 targetApiVersion=102
 staticScope=true
