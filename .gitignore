@@ -1,0 +1,17 @@
+# Build outputs & generated APKs
+build/
+*.apk
+*.idsig
+*.dex
+
+# Signing keystores (never commit private keys)
+keystore/
+*.jks
+*.keystore
+
+# IDE & OS metadata
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
