@@ -1,12 +1,12 @@
 # HyperIosNavBar
 
-适用于 **HyperOS 4（Android 17）** 的轻量级 LSPosed 模块（`libxposed` API 101–102，仅作用域 `system` / 系统框架），将系统手势指示条（小白条）改造为类似 iOS 的交互与沉浸体验：
+适用于 **HyperOS 4（Android 17）** 的轻量级 LSPosed 模块（`libxposed` API 101–102，推荐作用域 `system` + `com.android.systemui`），将系统手势指示条（小白条）改造为类似 iOS 的交互、配色与沉浸体验：
 
-- **小白条跟随 App 窗口**：上滑返回桌面、进入多任务悬停、缩放和回弹过程中，小白条紧贴 App 卡片底部同步缩放与位移，不再固定钉死在屏幕底边。
-- **启动瞬间即附着与显示**：从桌面打开 App 的第 0 帧即把小白条挂到目标 App 窗口并恢复可见，消除“打开 App 后延迟约 0.2s 才淡入”以及“刚点开立刻上滑时小白条不跟随”的问题。
+- **小白条跟随 App 窗口（含并行切换转移）**：上滑返回桌面、进入多任务悬停、缩放、回弹以及**刚滑出旧 App 就立刻点开新 App 的并行启动（`isParallel=true`）**过程中，小白条紧贴当前 App 卡片同步缩放与位移，不再固定钉死在屏幕底边，也不会粘留在已退出的旧 App 上。
+- **启动瞬间准确配色 + 消除“黑 → 白 → 黑”闪变（v1.7.0）**：在 `com.android.systemui` 侧结合 `LIGHT_NAVIGATION_BARS` 与按包名缓存的真实硬件采样结果，在 App 启动第 0 帧即瞬切正确黑白颜色（解决深色桌面停留后首次打开浅色 App 出现“白底白条”隐形的问题），将手势模式变色动画从 400ms 缩短至 100ms，并拦截过渡期 `MODE_OPAQUE`/`MODE_SEMI_TRANSPARENT` 触发的无动画刷白。
 - **桌面隐藏且无闪烁**：回到桌面后隐藏小白条；上滑离开 App 中途（未完全落地前）小白条仍贴在卡片上保持可见，完全回到桌面时原子切回隐藏，移除原生 266ms 淡入残留。
-- **不识别 App 的全局默认沉浸（v1.2.0）**：在 `system_server` 的 `InsetsPolicy` 层统一对所有普通应用窗口清零手势导航栏占位，不依赖包名白名单或视图树启发式规则，所有 App（含半透明侧滑、旧版应用、`targetSdk >= 35` 应用、WebView、弹窗）默认全屏延伸至小白条下方。
-- **轻量、安全、支持热重载**：仅 Hook `system_server`，无需勾选桌面（`com.miui.home`）或 SystemUI；声明 `autoHotReload=true`，后续更新模块无需重启手机（适合临时 Root 环境）。
+- **保留安全区不压字 + 原生硬件取色 + 按需解锁 `targetSdk >= 35` 黑边**：在 `system_server` 侧驱动 HyperOS 4 原生 `MiuiNBIController` 与 `SurfaceFlinger` 硬件实时底边取色（自动清空官方版本封顶并向缺少 `"*"` 的官方规则补入硬件取色兜底），完整保留 `65px` 安全区绝不压字；对极少数因 Android 15–17 强制 Edge-to-Edge 仍留黑边的 `targetSdk >= 35` 应用（如 NGA），可在 LSPosed 中按需单独勾选该应用以解锁原生硬件取色，其余应用（含银行/支付/游戏）保持零进程注入。
+- **轻量、安全、支持热重载**：默认仅作用于 `system_server` 与 `com.android.systemui`，无需勾选桌面（`com.miui.home`）；声明 `autoHotReload=true`，后续更新模块无需重启手机（适合临时 Root 环境）。
 
 ## 已实测环境
 
@@ -14,33 +14,56 @@
 - 系统：HyperOS 4（`OS4.0.5.0.XOCCNXM`，Android 17 / API 37）
 - 框架：KernelSU + Zygisk + LSPosed `2.2.2`（`libxposed` API 102）
 
-> 其他 HyperOS / Android 15–17 机型若存在同名 `WindowManager` 内部方法也可兼容，反射失败的 Hook 会按单点降级处理，不会引起系统崩溃。
+> 其他 HyperOS / Android 15–17 机型若存在同名 `WindowManager` / `SystemUI` 内部方法也可兼容，反射失败的 Hook 会按单点降级处理，不会引起系统崩溃。
 
-## 工作原理（v1.2.0，6 个 Hook）
+## 工作原理（v1.7.0，6 个系统框架 Hook + 5 个系统界面 Hook + 2 个按需应用侧 Hook）
 
-模块在 `system_server` 内通过反射安装以下 6 个 Hook（[MainHook.java](src/com/bo/hyperiosnavbar/MainHook.java)）：
+### 1. 系统框架侧（`system_server`，默认必选，6 个 Hook）
 
 1. `DisplayPolicy.shouldAttachNavBarToAppDuringTransition`  
    覆盖系统内置 Overlay 关闭的 `config_attachNavBarToAppDuringTransition` 开关，使手势导航栏窗口在过渡动画期间附着到应用窗口。
 2. `Transition.handleLegacyRecentsStartBehavior`  
-   在从桌面/最近任务启动 App（`TRANSIT_OPEN` / `TRANSIT_TO_FRONT`）的过渡开始第 0 帧，即把 `NavigationBar0` 挂接到目标任务并设 `alpha=1.0f`，消除快速打断上滑脱手与启动延迟淡入。
+   - 在桌面/最近任务启动 App（包括 `TRANSIT_FLAG_IS_RECENTS`、普通 `flags=0x0` 的 `TransitionStub.isHomeLaunchApp()` 过渡，以及旧 App 退出未结束时立刻打开新 App 的并行启动 `isParallel=true`）就绪时，立即将 `NavigationBar0` 直接附着（或从旧退出任务转移）到目标打开任务 `openingWC`，置 `alpha=1.0f` 并暂停过渡期亮度采样。
+   - 取消 `v1.6.0` 在 `PreStartupAnimation.start`（`ACTION_DOWN`）时提前把小白条亮在桌面底部的逻辑，避免放大过程中穿帮停在桌面底边。
 3. `DisplayPolicyStubImpl.getExtraNavigationBarAppearance`  
    直接通过 `SurfaceControl.Transaction.setAlpha` 控制 `NavigationBar0` `WindowToken` 的透明度：仅在未附着于动画卡片且当前为桌面时设为 `0.0f`，避免 SystemUI 提前隐藏或 200ms Folme 淡入。
 4. `Transition.legacyRestoreNavigationBarFromApp`  
-   过渡结束时跳过原生 266ms 淡入 Leash，按是否返回桌面/最近任务原子设置 `alpha`（`0.0f` / `1.0f`）并直接 Reparent 还原，同时防止旧过渡误拆新过渡的小白条归属。
-5. `InsetsPolicy.adjustInsetsForWindow(WindowState, InsetsState, boolean)`  
-   主屏全面屏手势模式下，对所有普通应用窗口及子窗口（`type 1..1999`，排除桌面/最近任务、输入法窗口及 `>=2000` 系统窗口）克隆 `InsetsState` / `InsetsSource` 并清零 `TYPE_NAVIGATION_BARS` 的 `frame`、`visibleFrame`、Android 17 新增 `mAttachedInsets` 与 `boundingRects`，设置 `FLAG_SUPPRESS_SCRIM`、清除 `FLAG_FORCE_CONSUMING`。
-6. `InsetsPolicy.getInsetsForWindowMetrics(WindowToken, InsetsState)`  
-   同步处理应用通过 `WindowMetrics` 查询导航栏 Insets 的路径，保持布局测量与窗口 Insets 一致。
+   过渡结束时跳过原生 266ms 淡入 Leash，按是否存在可见标准应用任务 / 是否返回桌面原子设置 `alpha`（`0.0f` / `1.0f`）并直接 Reparent 还原，同时通过 `mAttachedOwner` 防止旧退出过渡（如并发切换时的旧任务）误拆新启动任务的小白条归属。
+5. `MiuiNBIController.getSystemNBIRules(String)`  
+   - 对未配置规则的第三方应用（`uid % 100000 >= 10000 && !FLAG_SYSTEM`，兼容双开分身 `u999`）下发 `enable=true`、`versionCode=""` 及通配符规则 `{"*":{"mode":-1,"sf_sampling_mode":1,"dialogMode":1,"popupMode":1,"appNavColorDisabled":1}}`。
+   - 对小米云控表中已启用的第三方应用，清空官方 `versionCode` 禁用阈值防止升级 App 后失效，并在保留每一条官方特调 Activity 规则的前提下，为缺少 `"*"` 的规则表补入 `"*"` 硬件取色兜底；官方显式 `enable=false`（如游戏/相机）予以保留。
+6. `MiuiNBIController.isEnableNavigationBarImmersive(String)`  
+   同步返回未入表第三方应用的 NBI 启用状态，与 `getSystemNBIRules` 保持一致。
 
-原始 `InsetsStateController` 与 `InsetsSource.mVisible` 不做原地修改，因此全屏视频/游戏主动隐藏小白条、输入法底部高度、桌面 Dock、手势热区、小白条自动反色以及切回三键导航均不受影响。
+### 2. 系统界面侧（`com.android.systemui`，默认必选，5 个 Hook）
+
+1. `NavigationBarTransitions.getTintAnimationDuration`  
+   将旗舰机手势模式下的小白条黑白变色动画时长从 `400ms` 缩短为 `100ms`，保留三键导航原时长。
+2. `NavigationBarTransitions.onTransition`  
+   手势模式下拦截过渡/输入法切换期间短暂的 `MODE_OPAQUE (4)` / `MODE_SEMI_TRANSPARENT (1)` 触发的 `RegionSamplingHelper.stop()` 与 `setIconsDark(false, false, false)` 硬重置刷白，且在 `system_server` 暂停亮度采样期间阻止提前重启采样，消除“放大后黑 → 白 → 黑”。
+3. `NavigationBarControllerImpl$1.setNavigationBarLumaSamplingEnabled`（含 `CommandQueue` 回退）  
+   实时跟踪 `system_server` 下发的亮度采样暂停/恢复状态，并附带 `2500ms` 安全超时兜底。
+4. `NavigationBar$9.onRegionDarknessChanged`  
+   过渡暂停期间丢弃滞后到达的暗色壁纸采样回调；稳定停留应用内时按包名缓存真实硬件采样得到的黑白结果。
+5. `NavigationBar.onSystemBarAttributesChanged`  
+   打开非桌面 App 时，结合 `APPEARANCE_LIGHT_NAVIGATION_BARS`、按包名缓存的真实采样色及 `APPEARANCE_LIGHT_STATUS_BARS` 0ms 瞬切初始小白条颜色（带同包名防回弹保护，忽略桌面 `com.miui.home`），彻底解决深色桌面停留后首次打开浅色 App 时的“白底白条”。
+
+### 3. 按需应用侧（仅对你在 LSPosed 中手动多勾的个别 `targetSdk >= 35` 应用生效，2 个 Hook）
+
+默认无需勾选任何第三方应用；仅针对少数因 `targetSdk >= 35` 触发强制 Edge-to-Edge 仍留黑边的应用（例如 NGA），在 LSPosed 中手动多勾选该应用并重启该应用后生效：
+
+1. `PhoneWindow.isEdgeToEdgeEnforced` → 返回 `false`  
+   避免窗口初始化时置上 `mEdgeToEdgeEnforced=true` 与 `mDecorFitsSystemWindows=false`（否则 `DecorViewImmersiveImpl` 与 `isNavBarHidden()` 会直接跳过原生 NBI 且禁止绘制底栏颜色）。
+2. `DecorViewImmersiveImpl.onAttachedToWindow`  
+   二次确保 `mEdgeToEdgeEnforced=false`，并兜底触发 `MiuiNBIManagerStub.init`、启用 `mIsNBIEnable` 与补齐通配符 `"*"` 硬件取色规则。
+
+> 绝不注入桌面（`com.miui.home`）、银行、支付或游戏进程；未勾选的第三方应用保持零进程注入。
 
 ## 安装与使用
 
 1. 从 [Releases](../../releases) 下载对应版本的 `HyperIosNavBar-v*.apk` 并安装。
-2. 在 **LSPosed Manager** 中启用 `HyperIosNavBar`，确认作用域已勾选 **系统框架（`system`）**（模块已配置 `staticScope=true`，会自动锁定）。
-3. 首次启用后执行一次 **软重启**（例如 KernelSU `ksud soft-reboot`）或重启系统使 `system_server` 加载模块；之后升级新版 APK 借助 `autoHotReload=true` 可直接热重载生效。
-4. 升级至 v1.2.0 后，已经在后台常驻的 App 划掉重开一次即可按新的全局沉浸 Insets 重新布局。
+2. 在 **LSPosed Manager** 中启用 `HyperIosNavBar`，确认作用域已勾选 **系统框架（`system`）** 和 **系统界面（`com.android.systemui`）**（均为默认推荐项）；如遇到极少数 `targetSdk >= 35` 仍留底部黑边的 App（如 NGA），可在作用域里**单独多勾选该 App**，其余应用保持不勾选即可。
+3. 首次启用后执行一次 **软重启**（例如 KernelSU `ksud soft-reboot`）使 `system_server` 与 `com.android.systemui` 加载模块；若之前已加载 `system_server`、仅新增勾选 `com.android.systemui`，只需重启 `com.android.systemui` 进程（无需重启手机，不掉临时 Root）；之后升级新版 APK 借助 `autoHotReload=true` 可在双端直接热重载生效。
 
 ## 本地编译（Windows PowerShell）
 
@@ -57,6 +80,27 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 产物输出在 `build\HyperIosNavBar.apk`（首次运行会自动在本地 `keystore\hyperiosnavbar.jks` 生成签名密钥，该目录已被 `.gitignore` 忽略；也可通过环境变量 `HYPER_KEYSTORE` / `HYPER_STORE_PASS` / `HYPER_KEY_PASS` / `HYPER_KEY_ALIAS` 指定自定义密钥）。
 
 ## 版本记录
+
+### v1.7.0（`versionCode 8`）
+- **双端协同修复三大问题（`system_server` + `com.android.systemui`）**：
+  - **修复并行启动（`isParallel=true`）放大完才出条**：在 `handleNonRecentsHomeLaunch` 中接入 `TransitionStub.isHomeLaunchApp()` 与 `TRANSIT_CHANGE` 检测，不再因旧退出任务仍持有 `mNavigationBarAttachedToApp` 而跳过，直接将 `NavigationBar0` 转移附着到新打开的 App 任务，并强化 `legacyRestoreNavigationBarFromApp` 的 `mAttachedOwner` 与可见任务判断。
+  - **修复放大过程中穿帮停在桌面底部**：移除 `v1.6.0` 在 `PreStartupAnimation.start`（`ACTION_DOWN`）时于桌面底部提前显现的逻辑，恢复直接附着至打开中的 App `Task`。
+  - **修复停桌面后首次开浅色 App“白底白条”与“黑 → 白 → 黑”闪变**：新增 `com.android.systemui` 作用域的 5 个 Hook，实现 `400ms -> 100ms` 变色提速、拦截手势模式 `MODE_OPAQUE`/`MODE_SEMI_TRANSPARENT` 无动画硬刷白、过渡暂停期亮度采样拦截，以及基于 `LIGHT_NAVIGATION_BARS` + 按包名硬件采样缓存的 0ms 启动预着色。
+  - 完善多进程 `onHotReloading`/`onHotReloaded` 类加载器保存，支持 `system_server` 与 `com.android.systemui` 双端无重启热重载。
+
+### v1.6.0（`versionCode 7`）
+- 尝试通过延迟附着并在 `BarFollowAnimationImpl.updateBarState` 捕获中途上滑中断时即时提升附着来绕开 `windowCrop` 裁剪（实验性迭代，已由 `v1.7.0` 双端方案替代）。
+
+### v1.5.0（`versionCode 6`）
+- 新增 `PreStartupAnimation` 生命周期 Hook 以尝试提前在桌面展开阶段显现小白条（实验性迭代，已整合重构至 `v1.7.0`）。
+
+### v1.4.0（`versionCode 5`）
+- **优化 1（规则注入增强，纯 `system_server`）**：对小米云控表中已启用的第三方应用清空官方 `versionCode` 版本阈值，并在完整保留官方单 Activity 规则的前提下，自动为缺少 `"*"` 的规则表补入 `"*"` 硬件取色兜底。
+- **优化 2（按需解锁 `targetSdk >= 35` 黑边）**：放开 `staticScope=false`，新增仅对用户手动勾选的第三方应用生效的 2 个轻量 Hook（`PhoneWindow.isEdgeToEdgeEnforced -> false` 与 `DecorViewImmersiveImpl.onAttachedToWindow` 兜底初始化），可在不注入银行/游戏进程的前提下让 NGA 等 `targetSdk >= 35` 应用也启用系统原生 `SurfaceFlinger` 硬件取色且绝不压字。
+
+### v1.3.0（`versionCode 4`）
+- **路线 1A（零压字 + 原生硬件取色沉浸）**：移除 v1.2.0 的 `InsetsPolicy` 清零 Hook，完整恢复 `65px` 底部安全区，彻底消除小白条遮挡底栏文字的问题。
+- 新增 `MiuiNBIController.getSystemNBIRules` 与 `isEnableNavigationBarImmersive` Hook：对未配置的第三方应用自动下发 `enable=true` 与通配符 `*` 规则（`sf_sampling_mode=1`、`dialogMode=1`、`popupMode=1`、`appNavColorDisabled=1`），在纯 `system_server` 作用域下唤醒 HyperOS 4 原生 `SurfaceFlinger` 实时底边取色。
 
 ### v1.2.0（`versionCode 3`）
 - **通用无识别沉浸**：移除按包名/视图树生效的 `MiuiNBIController` 与 `CompatChange` Hook，改为 `InsetsPolicy` 层双入口统一清零 `TYPE_NAVIGATION_BARS`（含 Android 17 `mAttachedInsets`），所有应用默认全屏沉浸，不再出现黑条/遮罩。

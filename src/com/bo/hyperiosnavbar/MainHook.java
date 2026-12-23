@@ -1,83 +1,110 @@
 package com.bo.hyperiosnavbar;
 
-import android.graphics.Insets;
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.res.TypedArray;
 import android.graphics.Rect;
+import android.os.Bundle;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.SurfaceControl;
-import android.view.WindowManager;
+import android.view.WindowInsetsController;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
+import org.json.JSONObject;
+
 import java.lang.ref.WeakReference;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainHook extends XposedModule {
     private static final String TAG = "HyperIosNavBar";
+    private static final String VERSION = "v1.7.0";
 
+    private static final String PKG_SYSTEMUI = "com.android.systemui";
+    private static final String PKG_HOME = "com.miui.home";
+
+    // system_server Transition constants (verified on HyperOS 4 / Android 17)
     private static final int TRANSIT_FLAG_IS_RECENTS = 0x80;
     private static final int TRANSIT_OPEN = 1;
     private static final int TRANSIT_CLOSE = 2;
     private static final int TRANSIT_TO_FRONT = 3;
     private static final int TRANSIT_TO_BACK = 4;
+    private static final int TRANSIT_CHANGE = 6;
     private static final int ACTIVITY_TYPE_STANDARD = 1;
+    private static final int ACTIVITY_TYPE_HOME = 2;
 
     private static final int STATE_STARTED = 1;
     private static final int STATE_PLAYING = 2;
 
-    // WindowManager.LayoutParams window type ranges & WindowInsets.Type / InsetsSource flags
-    private static final int FIRST_APPLICATION_WINDOW = 1;
-    private static final int LAST_SUB_WINDOW = 1999;
-    private static final int NAV_BAR_OPACITY_FORCE_TRANSPARENT = 2;
-    private static final int INSETS_TYPE_NAVIGATION_BARS = 1 << 1;
-    private static final int INSETS_FLAG_SUPPRESS_SCRIM = 1;
-    private static final int INSETS_FLAG_FORCE_CONSUMING = 4;
+    // SystemUI NavigationBar constants (verified in MiuiSystemUI classes2.dex)
+    private static final int NAV_BAR_MODE_GESTURAL = 2;
+    private static final int BAR_MODE_SEMI_TRANSPARENT = 1;
+    private static final int BAR_MODE_OPAQUE = 4;
+    private static final int GESTURAL_TINT_DURATION_MS = 100;
+    private static final long SYSUI_LAUNCH_PRETINT_WINDOW_MS = 350L;
+    private static final long SYSUI_LUMA_PAUSE_SAFETY_TTL_MS = 2500L;
 
-    // Tristate for NavigationBar0 WindowToken alpha managed by this module
+    // Native HyperOS 4 NBI wildcard rule for Route 1A:
+    // - mode=-1 (DEFAULT, preserves 65px safe area, zero text overlap)
+    // - sf_sampling_mode=1 (hardware SurfaceFlinger pixel sampling)
+    // - dialogMode=1, popupMode=1, appNavColorDisabled=1
+    private static final String DEFAULT_SF_ACTIVITY_RULES_JSON =
+            "{\"*\":{\"mode\":-1,\"sf_sampling_mode\":1,\"dialogMode\":1,\"popupMode\":1,\"appNavColorDisabled\":1}}";
+    private static final int PER_USER_RANGE = 100000;
+    private static final int FIRST_APPLICATION_UID = 10000;
+
+    // Tristate for NavigationBar0 WindowToken alpha managed in system_server
     private static final int NAV_ALPHA_UNKNOWN = -1;
     private static final int NAV_ALPHA_VISIBLE = 0;
     private static final int NAV_ALPHA_HIDDEN = 1;
 
-    private volatile ClassLoader mSystemClassLoader;
+    private volatile ClassLoader mProcessClassLoader;
+    private final AtomicBoolean mSystemUiHooksInstalled = new AtomicBoolean(false);
+    private final AtomicBoolean mAppHooksInstalled = new AtomicBoolean(false);
+
+    // ---- system_server runtime state ----
     private volatile WeakReference<Object> mAttachedOwner = new WeakReference<>(null);
     private volatile int mNavBarAlphaState = NAV_ALPHA_UNKNOWN;
 
-    // Cached reflection handles for Transition / DisplayPolicy / WindowState / SurfaceControl.Transaction
+    // ---- system_server cached reflection handles ----
     private Field fDpNavigationBar;
     private Field fDpFocusedWindow;
     private Field fDpSystemUiControllingWindow;
-    private Field fDpNavBarOpacityMode;
     private Field fTransFlags;
     private Field fTransRecentsDisplayId;
     private Field fTransController;
     private Field fTransState;
     private Field fTransSyncId;
     private Field fTransTargets;
+    private Field fTransStub;
     private Field fChangeInfoContainer;
     private Field fTcNavBarAttached;
     private Field fTcAtm;
     private Field fAtmRootWindowContainer;
     private Field fWsToken;
-    private Field fWsAttrs;
-    private Field fWsIsImWindow;
-    private Field fWtWindowType;
     private Field fWcDisplayContent;
     private Field fWcTransitionController;
     private Field fDcWmService;
     private Field fDcIsDefaultDisplay;
+    private Field fDcDisplayId;
     private Field fTaskInfoDisplayId;
 
+    private Method mTransStubIsHomeLaunchApp;
     private Method mDcGetDisplayPolicy;
     private Method mDcGetAsyncRotationController;
     private Method mDcGetImeContainer;
     private Method mDcGetPendingTransaction;
     private Method mDpShouldAttachNavBar;
     private Method mDpGetNavigationBar;
-    private Method mDpHasSideGestures;
     private Method mRwcGetDisplayContent;
     private Method mWmsScheduleAnimationLocked;
     private Method mWsIsActivityTypeHome;
@@ -108,24 +135,41 @@ public final class MainHook extends XposedModule {
     private Method mScTxSetRelativeLayer;
     private Method mScTxSetAlpha;
 
-    // Cached reflection handles for universal InsetsPolicy / InsetsState / InsetsSource immersion
-    private Field fIpDisplayContent;
-    private Field fIpPolicy;
-    private Field fSrcInsetsBoundingRects;
-    private Constructor<?> cInsetsStateCopy;
-    private Constructor<?> cInsetsSourceCopy;
-    private Method mIsSourceSize;
-    private Method mIsSourceAt;
-    private Method mIsAddSource;
-    private Method mSrcGetType;
-    private Method mSrcGetFrame;
-    private Method mSrcGetVisibleFrame;
-    private Method mSrcGetAttachedInsets;
-    private Method mSrcSetFrame;
-    private Method mSrcSetVisibleFrame;
-    private Method mSrcSetAttachedInsets;
-    private Method mSrcSetBoundingRects;
-    private Method mSrcSetFlags;
+    // Cached reflection handles for HyperOS 4 native MiuiNBIController (Route 1A - system_server)
+    private Field fNbiContext;
+    private Method mNbiHasConfigForPackage;
+
+    // ---- com.android.systemui runtime state & reflection handles ----
+    private volatile boolean mLumaSamplingAllowed = true;
+    private volatile long mLumaPausedUptimeMs = 0L;
+    private volatile String mCurrentSysUiPkg = null;
+    private volatile long mCurrentAppEntryUptimeMs = 0L;
+    private volatile Boolean mPreTintAppliedDark = null;
+    private final ConcurrentHashMap<String, Boolean> mLastSettledDarkByPkg = new ConcurrentHashMap<>();
+
+    private Class<?> clsSysUiNavBar;
+    private Field fNbtNavBarMode;
+    private Field fNbtListeners;
+    private Field fNbtLightTransCtrl;
+    private Field fNbNavBarTransitions;
+    private Field fNbRegionSamplingHelper;
+    private Field fNbSamplingBounds;
+    private Field fNbNavBarMode;
+    private Method mBarApplyModeBackground;
+    private Method mNbtApplyLightsOut;
+    private Method mRshStart;
+    private Method mLbtcSetIconsDark;
+
+    // ---- Opt-in App-process E2E bypass & NBI init reflection handles ----
+    private Method mDecorGetPhoneWindow;
+    private Field fPwEdgeToEdgeEnforced;
+    private Method mNbiStubGetInstance;
+    private Method mNbiStubIsEnable;
+    private Method mNbiStubInit;
+    private Field fNbiImplIsEnable;
+    private Field fNbiImplActivityRules;
+    private Method mNbiImplParseActivityRules;
+    private Method mNbiImplRegisterGlobalObservers;
 
     public MainHook() {
         super();
@@ -133,7 +177,7 @@ public final class MainHook extends XposedModule {
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
-        info("module loaded: v1.2.0 process=" + param.getProcessName()
+        info("module loaded: " + VERSION + " process=" + param.getProcessName()
                 + " systemServer=" + param.isSystemServer()
                 + " api=" + getApiVersion()
                 + " fw=" + getFrameworkName() + " " + getFrameworkVersion());
@@ -142,21 +186,58 @@ public final class MainHook extends XposedModule {
     @Override
     public void onSystemServerStarting(SystemServerStartingParam param) {
         ClassLoader cl = param.getClassLoader();
-        mSystemClassLoader = cl;
-        info("onSystemServerStarting: installing hooks (v1.2.0)");
-        installAllHooks(cl);
+        mProcessClassLoader = cl;
+        info("onSystemServerStarting: installing hooks (" + VERSION + ")");
+        installSystemServerHooks(cl);
+    }
+
+    @Override
+    public void onPackageLoaded(PackageLoadedParam param) {
+        if (param == null || !param.isFirstPackage()) return;
+        String pkg = param.getPackageName();
+        if (pkg == null || pkg.isEmpty()
+                || "android".equals(pkg)
+                || "system".equals(pkg)
+                || PKG_HOME.equals(pkg)) {
+            return;
+        }
+
+        ClassLoader cl = param.getDefaultClassLoader();
+        if (cl == null) cl = MainHook.class.getClassLoader();
+
+        if (PKG_SYSTEMUI.equals(pkg)) {
+            mProcessClassLoader = cl;
+            if (mSystemUiHooksInstalled.compareAndSet(false, true)) {
+                info("onPackageLoaded: installing SystemUI tint/anti-flash hooks (" + VERSION + ")");
+                installSystemUiHooks(cl);
+            }
+            return;
+        }
+
+        ApplicationInfo ai = param.getApplicationInfo();
+        if (ai != null) {
+            int appId = ai.uid % PER_USER_RANGE;
+            if (appId < FIRST_APPLICATION_UID || (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0) {
+                return;
+            }
+        }
+        mProcessClassLoader = cl;
+        if (!mAppHooksInstalled.compareAndSet(false, true)) return;
+        info("onPackageLoaded: installing opt-in E2E bypass & NBI init hooks for " + pkg + " (" + VERSION + ")");
+        installOptInAppHooks(cl, pkg);
     }
 
     @Override
     public boolean onHotReloading(HotReloadingParam param) {
-        param.setSavedInstanceState(mSystemClassLoader);
-        info("onHotReloading: saving system ClassLoader");
+        param.setSavedInstanceState(mProcessClassLoader);
+        info("onHotReloading: saving ClassLoader");
         return true;
     }
 
     @Override
     public void onHotReloaded(HotReloadedParam param) {
-        info("onHotReloaded: v1.2.0 process=" + param.getProcessName());
+        String proc = param.getProcessName();
+        info("onHotReloaded: " + VERSION + " process=" + proc + " systemServer=" + param.isSystemServer());
         ClassLoader cl = null;
         Object saved = param.getSavedInstanceState();
         if (saved instanceof ClassLoader) {
@@ -176,25 +257,52 @@ public final class MainHook extends XposedModule {
                 }
             }
         }
+
         mNavBarAlphaState = NAV_ALPHA_UNKNOWN;
-        if (cl != null) {
-            mSystemClassLoader = cl;
-            installAllHooks(cl);
+        mLumaSamplingAllowed = true;
+        mLumaPausedUptimeMs = 0L;
+        mCurrentSysUiPkg = null;
+        mCurrentAppEntryUptimeMs = 0L;
+        mPreTintAppliedDark = null;
+
+        if (param.isSystemServer()) {
+            if (cl != null) {
+                mProcessClassLoader = cl;
+                installSystemServerHooks(cl);
+            } else {
+                error("onHotReloaded: unable to recover system_server ClassLoader", null);
+            }
+        } else if (PKG_SYSTEMUI.equals(proc)) {
+            mSystemUiHooksInstalled.set(false);
+            ClassLoader uiCl = cl != null ? cl : MainHook.class.getClassLoader();
+            mProcessClassLoader = uiCl;
+            if (mSystemUiHooksInstalled.compareAndSet(false, true)) {
+                installSystemUiHooks(uiCl);
+            }
         } else {
-            error("onHotReloaded: unable to recover system_server ClassLoader", null);
+            mAppHooksInstalled.set(false);
+            ClassLoader appCl = cl != null ? cl : MainHook.class.getClassLoader();
+            mProcessClassLoader = appCl;
+            if (mAppHooksInstalled.compareAndSet(false, true)) {
+                installOptInAppHooks(appCl, proc);
+            }
         }
     }
 
-    private void installAllHooks(ClassLoader cl) {
+    // ============================================================================================
+    // PART 1: system_server hooks (pill follow, parallel launch transfer, hide on Home, native NBI)
+    // ============================================================================================
+
+    private void installSystemServerHooks(ClassLoader cl) {
         int ok = 0;
         if (initCoreReflection(cl)) {
-            if (hookForceAttachNavBar(cl)) ok++;
+            if (hookForceAttachNavBar()) ok++;
             if (hookLaunchAttachNavBar(cl)) ok++;
             if (hookHomeHandleVisibility(cl)) ok++;
             if (hookRestoreNavBarWithoutFade(cl)) ok++;
-            ok += hookUniversalImmersiveNavBarInsets(cl);
+            ok += hookNativeNbiSfSampling(cl);
         }
-        info("hook installation finished: " + ok + "/6 active");
+        info("system_server hook installation finished: " + ok + "/6 active");
     }
 
     private boolean initCoreReflection(ClassLoader cl) {
@@ -220,25 +328,29 @@ public final class MainHook extends XposedModule {
             fDpNavigationBar = ReflectUtil.findField(clsDisplayPolicy, "mNavigationBar");
             fDpFocusedWindow = ReflectUtil.findField(clsDisplayPolicy, "mFocusedWindow");
             fDpSystemUiControllingWindow = ReflectUtil.findField(clsDisplayPolicy, "mSystemUiControllingWindow");
-            fDpNavBarOpacityMode = ReflectUtil.findField(clsDisplayPolicy, "mNavBarOpacityMode");
             fTransFlags = ReflectUtil.findField(clsTransition, "mFlags");
             fTransRecentsDisplayId = ReflectUtil.findField(clsTransition, "mRecentsDisplayId");
             fTransController = ReflectUtil.findField(clsTransition, "mController");
             fTransState = ReflectUtil.findField(clsTransition, "mState");
             fTransSyncId = ReflectUtil.findField(clsTransition, "mSyncId");
             fTransTargets = ReflectUtil.findField(clsTransition, "mTargets");
+            try {
+                fTransStub = ReflectUtil.findField(clsTransition, "mTransitionStub");
+                Class<?> clsTransStub = ReflectUtil.loadClass(cl, "com.android.server.wm.TransitionStub");
+                mTransStubIsHomeLaunchApp = ReflectUtil.findMethod(clsTransStub, "isHomeLaunchApp");
+            } catch (Throwable t) {
+                warn("TransitionStub.isHomeLaunchApp reflection unavailable: " + t.getMessage());
+            }
             fChangeInfoContainer = ReflectUtil.findField(clsChangeInfo, "mContainer");
             fTcNavBarAttached = ReflectUtil.findField(clsTransitionController, "mNavigationBarAttachedToApp");
             fTcAtm = ReflectUtil.findField(clsTransitionController, "mAtm");
             fAtmRootWindowContainer = ReflectUtil.findField(clsAtm, "mRootWindowContainer");
             fWsToken = ReflectUtil.findField(clsWindowState, "mToken");
-            fWsAttrs = ReflectUtil.findField(clsWindowState, "mAttrs");
-            fWsIsImWindow = ReflectUtil.findField(clsWindowState, "mIsImWindow");
-            fWtWindowType = ReflectUtil.findField(clsWindowToken, "windowType");
             fWcDisplayContent = ReflectUtil.findField(clsWindowContainer, "mDisplayContent");
             fWcTransitionController = ReflectUtil.findField(clsWindowContainer, "mTransitionController");
             fDcWmService = ReflectUtil.findField(clsDisplayContent, "mWmService");
             fDcIsDefaultDisplay = ReflectUtil.findField(clsDisplayContent, "isDefaultDisplay");
+            fDcDisplayId = ReflectUtil.findField(clsDisplayContent, "mDisplayId");
             fTaskInfoDisplayId = ReflectUtil.findField(clsTaskInfo, "displayId");
 
             mDcGetDisplayPolicy = ReflectUtil.findMethod(clsDisplayContent, "getDisplayPolicy");
@@ -247,7 +359,6 @@ public final class MainHook extends XposedModule {
             mDcGetPendingTransaction = ReflectUtil.findMethod(clsDisplayContent, "getPendingTransaction");
             mDpShouldAttachNavBar = ReflectUtil.findMethod(clsDisplayPolicy, "shouldAttachNavBarToAppDuringTransition");
             mDpGetNavigationBar = ReflectUtil.findMethod(clsDisplayPolicy, "getNavigationBar");
-            mDpHasSideGestures = ReflectUtil.findMethod(clsDisplayPolicy, "hasSideGestures");
             mRwcGetDisplayContent = ReflectUtil.findMethod(clsRwc, "getDisplayContent", int.class);
             mWmsScheduleAnimationLocked = ReflectUtil.findMethod(clsWms, "scheduleAnimationLocked");
             mWsIsActivityTypeHome = ReflectUtil.findMethod(clsWindowState, "isActivityTypeHome");
@@ -289,7 +400,7 @@ public final class MainHook extends XposedModule {
     }
 
     // Hook 1: Always allow attaching NavigationBar0 to App during transitions
-    private boolean hookForceAttachNavBar(ClassLoader cl) {
+    private boolean hookForceAttachNavBar() {
         try {
             hook(mDpShouldAttachNavBar)
                     .setId("force_attach_navbar")
@@ -313,7 +424,9 @@ public final class MainHook extends XposedModule {
         }
     }
 
-    // Hook 2: Attach NavigationBar0 during Home->App launch AND restore alpha=1f on frame 0
+    // Hook 2: Attach NavigationBar0 directly onto the opening App Task during Home/Recents launch,
+    // including HyperOS 4 parallel launches (isParallel=true, flags=0x0, isHomeLaunchApp=true) where
+    // NavigationBar0 was still glued to the previous closing App Task.
     private boolean hookLaunchAttachNavBar(ClassLoader cl) {
         try {
             Class<?> clsTransition = ReflectUtil.loadClass(cl, "com.android.server.wm.Transition");
@@ -346,7 +459,10 @@ public final class MainHook extends XposedModule {
         if (transition == null || dc == null || info == null) return;
 
         int flags = ReflectUtil.getInt(fTransFlags, transition);
-        if ((flags & TRANSIT_FLAG_IS_RECENTS) == 0) return;
+        if ((flags & TRANSIT_FLAG_IS_RECENTS) == 0) {
+            handleNonRecentsHomeLaunch(transition, dc, info);
+            return;
+        }
 
         int recentsDisplayId = ReflectUtil.getInt(fTransRecentsDisplayId, transition);
         if (recentsDisplayId < 0) return;
@@ -357,7 +473,8 @@ public final class MainHook extends XposedModule {
         Object dp = mDcGetDisplayPolicy.invoke(dc);
         if (dp == null) return;
 
-        // If native code already matched a CLOSE/TO_BACK standard task, record ownership and ensure alpha=1f
+        // If native AOSP matched a CLOSE/TO_BACK standard task (App -> Home swipe), record ownership
+        // and ensure alpha=1.0f so the pill rides the dragged App card cleanly.
         Object closingWC = findStandardTaskWC(info, recentsDisplayId, true);
         if (closingWC != null) {
             if (ReflectUtil.getBoolean(fTcNavBarAttached, controller)) {
@@ -367,7 +484,7 @@ public final class MainHook extends XposedModule {
             return;
         }
 
-        // Otherwise check OPEN/TO_FRONT standard task (Home/Recents launching an App)
+        // Home/Recents -> App launch with TRANSIT_FLAG_IS_RECENTS: attach directly to openingWC
         if (!Boolean.TRUE.equals(mDpShouldAttachNavBar.invoke(dp))) return;
         if (mDcGetAsyncRotationController.invoke(dc) != null) return;
 
@@ -375,21 +492,81 @@ public final class MainHook extends XposedModule {
         if (openingWC == null) return;
         if (Boolean.TRUE.equals(mWcInMultiWindowMode.invoke(openingWC))) return;
 
+        boolean wasAttached = ReflectUtil.getBoolean(fTcNavBarAttached, controller);
+        int syncId = ReflectUtil.getInt(fTransSyncId, transition);
+        if (attachNavBarToOpeningContainerLocked(transition, controller, dc, dp, openingWC, true)) {
+            info("attached navBar on launch transition syncId=" + syncId
+                    + (wasAttached ? " (transfer)" : ""));
+        }
+    }
+
+    // Handles HyperOS 4 Home -> App transitions with flags=0x0 (including parallel launches such as
+    // swiping out of App A and tapping App B within ~0.5s, where Home has mode=CHANGE and navBar
+    // is still attached to the closing App A).
+    private void handleNonRecentsHomeLaunch(Object transition, Object dc, Object info) throws Throwable {
+        if (!ReflectUtil.getBoolean(fDcIsDefaultDisplay, dc)) return;
+        int displayId = ReflectUtil.getInt(fDcDisplayId, dc);
+
+        Object controller = ReflectUtil.getObject(fTransController, transition);
+        if (controller == null) return;
+        boolean wasAttached = ReflectUtil.getBoolean(fTcNavBarAttached, controller);
+
+        boolean isHomeLaunch = isTransitionHomeLaunchApp(transition);
+        if (!isHomeLaunch) {
+            boolean homeClosing = hasTaskChange(info, displayId, ACTIVITY_TYPE_HOME, true);
+            boolean homeChangedDuringParallel = wasAttached
+                    && hasTaskChangeExactMode(info, displayId, ACTIVITY_TYPE_HOME, TRANSIT_CHANGE);
+            isHomeLaunch = homeClosing || homeChangedDuringParallel;
+        }
+        if (!isHomeLaunch) return;
+
+        Object dp = mDcGetDisplayPolicy.invoke(dc);
+        if (dp == null) return;
+        if (!Boolean.TRUE.equals(mDpShouldAttachNavBar.invoke(dp))) return;
+        if (mDcGetAsyncRotationController.invoke(dc) != null) return;
+
+        Object openingWC = findStandardTaskWC(info, displayId, false);
+        if (openingWC == null) return;
+        if (Boolean.TRUE.equals(mWcInMultiWindowMode.invoke(openingWC))) return;
+
+        int syncId = ReflectUtil.getInt(fTransSyncId, transition);
+        if (attachNavBarToOpeningContainerLocked(transition, controller, dc, dp, openingWC, true)) {
+            info("attached navBar on home launch transition syncId=" + syncId
+                    + (wasAttached ? " (parallel transfer)" : ""));
+        }
+    }
+
+    private boolean isTransitionHomeLaunchApp(Object transition) {
+        if (transition == null || fTransStub == null || mTransStubIsHomeLaunchApp == null) return false;
+        try {
+            Object stub = ReflectUtil.getObject(fTransStub, transition);
+            if (stub != null) {
+                return Boolean.TRUE.equals(mTransStubIsHomeLaunchApp.invoke(stub));
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private boolean attachNavBarToOpeningContainerLocked(
+            Object transition, Object controller, Object dc, Object dp, Object openingWC, boolean applyImmediately)
+            throws Throwable {
         Object navWindow = mDpGetNavigationBar.invoke(dp);
-        if (navWindow == null) return;
+        if (navWindow == null) return false;
         Object navToken = ReflectUtil.getObject(fWsToken, navWindow);
-        if (navToken == null) return;
+        if (navToken == null) return false;
 
         SurfaceControl navSc = (SurfaceControl) mWtGetSurfaceControl.invoke(navToken);
         SurfaceControl topSc = (SurfaceControl) mWcGetSurfaceControl.invoke(openingWC);
-        if (navSc == null || !navSc.isValid() || topSc == null || !topSc.isValid()) return;
+        if (navSc == null || !navSc.isValid() || topSc == null || !topSc.isValid()) return false;
+
+        Object tx = mWtGetPendingTransaction.invoke(navToken);
+        if (tx == null) return false;
 
         ReflectUtil.setBoolean(fTcNavBarAttached, controller, true);
         mAttachedOwner = new WeakReference<>(transition);
         mWtCancelAnimation.invoke(navToken);
 
-        Object tx = mWtGetPendingTransaction.invoke(navToken);
-        if (tx == null) return;
         mScTxReparent.invoke(tx, navSc, topSc);
         mScTxSetAlpha.invoke(tx, navSc, 1.0f);
         mScTxShow.invoke(tx, navSc);
@@ -397,19 +574,44 @@ public final class MainHook extends XposedModule {
 
         Object imeContainer = mDcGetImeContainer.invoke(dc);
         boolean imeVisible = imeContainer != null && Boolean.TRUE.equals(mImeIsVisible.invoke(imeContainer));
+        SurfaceControl imeSc = null;
         if (imeVisible) {
-            SurfaceControl imeSc = (SurfaceControl) mImeGetSurfaceControl.invoke(imeContainer);
+            imeSc = (SurfaceControl) mImeGetSurfaceControl.invoke(imeContainer);
             if (imeSc != null && imeSc.isValid()) {
                 mScTxSetRelativeLayer.invoke(tx, navSc, imeSc, 1);
             } else {
+                imeSc = null;
                 mScTxSetLayer.invoke(tx, navSc, Integer.MAX_VALUE);
             }
         } else {
             mScTxSetLayer.invoke(tx, navSc, Integer.MAX_VALUE);
         }
 
+        if (applyImmediately) {
+            SurfaceControl.Transaction immediateTx = new SurfaceControl.Transaction();
+            try {
+                immediateTx.reparent(navSc, topSc);
+                immediateTx.setAlpha(navSc, 1.0f);
+                mScTxShow.invoke(immediateTx, navSc);
+                if (imeSc != null) {
+                    mScTxSetRelativeLayer.invoke(immediateTx, navSc, imeSc, 1);
+                } else {
+                    immediateTx.setLayer(navSc, Integer.MAX_VALUE);
+                }
+                immediateTx.apply();
+            } finally {
+                immediateTx.close();
+            }
+            Object wms = ReflectUtil.getObject(fDcWmService, dc);
+            if (wms != null) {
+                mWmsScheduleAnimationLocked.invoke(wms);
+            }
+        }
+
+        // Pause hardware luma sampling during the transition so dark desktop wallpaper cannot tint
+        // the pill white mid-flight; SystemUI pre-tint hook handles instant accurate color instead.
         mTransSendLumaSampling.invoke(transition, dc, Boolean.FALSE);
-        info("attached navBar on launch transition syncId=" + ReflectUtil.getInt(fTransSyncId, transition));
+        return true;
     }
 
     private void ensureNavTokenAlphaOnPendingTx(Object dc, Object dp, float alpha, boolean isHidden) throws Throwable {
@@ -455,9 +657,44 @@ public final class MainHook extends XposedModule {
         return null;
     }
 
-    // Hook 3A: Control Home pill visibility directly via WindowToken SurfaceControl alpha.
-    // Never hides while mNavigationBarAttachedToApp==true (keeps pill on dragged app card),
-    // and avoids SystemUI's 200ms Folme fade-in lag on app launch.
+    private boolean hasTaskChange(Object info, int displayId, int targetActivityType, boolean closingMode) throws Throwable {
+        List<?> changes = (List<?>) mInfoGetChanges.invoke(info);
+        if (changes == null) return false;
+        for (int i = 0; i < changes.size(); i++) {
+            Object change = changes.get(i);
+            if (change == null) continue;
+            Object taskInfo = mChangeGetTaskInfo.invoke(change);
+            if (taskInfo == null) continue;
+            if (ReflectUtil.getInt(fTaskInfoDisplayId, taskInfo) != displayId) continue;
+            int activityType = (Integer) mTaskInfoGetActivityType.invoke(taskInfo);
+            if (activityType != targetActivityType) continue;
+            int mode = (Integer) mChangeGetMode.invoke(change);
+            boolean match = closingMode
+                    ? (mode == TRANSIT_CLOSE || mode == TRANSIT_TO_BACK)
+                    : (mode == TRANSIT_OPEN || mode == TRANSIT_TO_FRONT);
+            if (match) return true;
+        }
+        return false;
+    }
+
+    private boolean hasTaskChangeExactMode(Object info, int displayId, int targetActivityType, int exactMode) throws Throwable {
+        List<?> changes = (List<?>) mInfoGetChanges.invoke(info);
+        if (changes == null) return false;
+        for (int i = 0; i < changes.size(); i++) {
+            Object change = changes.get(i);
+            if (change == null) continue;
+            Object taskInfo = mChangeGetTaskInfo.invoke(change);
+            if (taskInfo == null) continue;
+            if (ReflectUtil.getInt(fTaskInfoDisplayId, taskInfo) != displayId) continue;
+            int activityType = (Integer) mTaskInfoGetActivityType.invoke(taskInfo);
+            if (activityType != targetActivityType) continue;
+            int mode = (Integer) mChangeGetMode.invoke(change);
+            if (mode == exactMode) return true;
+        }
+        return false;
+    }
+
+    // Hook 3A: Hide pill on Home via WindowToken SurfaceControl alpha; never hides while attached to App.
     private boolean hookHomeHandleVisibility(ClassLoader cl) {
         try {
             Class<?> clsStubImpl = ReflectUtil.loadClass(cl, "com.android.server.wm.DisplayPolicyStubImpl");
@@ -493,14 +730,7 @@ public final class MainHook extends XposedModule {
         Object tc = ReflectUtil.getObject(fWcTransitionController, winCandidate);
         boolean attached = tc != null && ReflectUtil.getBoolean(fTcNavBarAttached, tc);
 
-        boolean shouldHide;
-        if (attached) {
-            // Pill is attached to an animating/dragged app card: keep it visible!
-            shouldHide = false;
-        } else {
-            shouldHide = Boolean.TRUE.equals(mWsIsActivityTypeHome.invoke(winCandidate));
-        }
-
+        boolean shouldHide = !attached && Boolean.TRUE.equals(mWsIsActivityTypeHome.invoke(winCandidate));
         int desiredState = shouldHide ? NAV_ALPHA_HIDDEN : NAV_ALPHA_VISIBLE;
         boolean stateChanged = (mNavBarAlphaState != desiredState);
         if (!stateChanged && !shouldHide) {
@@ -528,7 +758,9 @@ public final class MainHook extends XposedModule {
         }
     }
 
-    // Hook 3B: Direct reparent restore without 266ms fade-in leash + atomic alpha=0f on Home return
+    // Hook 3B: Direct reparent restore without 266ms fade-in leash + atomic alpha=0f on Home return,
+    // with stale-owner guard so a closing transition finishing before a merged parallel launch
+    // never detaches the new App's pill prematurely.
     private boolean hookRestoreNavBarWithoutFade(ClassLoader cl) {
         try {
             Class<?> clsTransition = ReflectUtil.loadClass(cl, "com.android.server.wm.Transition");
@@ -563,7 +795,8 @@ public final class MainHook extends XposedModule {
             return true;
         }
 
-        // Prevent a stale finishing transition from detaching a newer active transition's navbar
+        // Prevent a stale finishing transition (e.g. closing App A #4242) from detaching a newer
+        // active parallel launch transition's navbar (#4243) while #4243 is still STARTED/PLAYING.
         Object owner = mAttachedOwner.get();
         if (owner != null && owner != transition) {
             int ownerState = ReflectUtil.getInt(fTransState, owner);
@@ -612,7 +845,7 @@ public final class MainHook extends XposedModule {
             return false;
         }
 
-        boolean returningToHome = isReturningToHomeOrRecents(transition, dp);
+        boolean hideNow = isReturningToHomeOrRecents(transition, dp);
 
         ReflectUtil.setBoolean(fTcNavBarAttached, controller, false);
         mAttachedOwner.clear();
@@ -621,10 +854,10 @@ public final class MainHook extends XposedModule {
         mWtCancelAnimation.invoke(navToken);
 
         int lastLayer = (Integer) mWtGetLastLayer.invoke(navToken);
-        mScTxSetAlpha.invoke(tx, navSc, returningToHome ? 0.0f : 1.0f);
+        mScTxSetAlpha.invoke(tx, navSc, hideNow ? 0.0f : 1.0f);
         mScTxSetLayer.invoke(tx, navSc, lastLayer);
         mScTxReparent.invoke(tx, navSc, parentSc);
-        mNavBarAlphaState = returningToHome ? NAV_ALPHA_HIDDEN : NAV_ALPHA_VISIBLE;
+        mNavBarAlphaState = hideNow ? NAV_ALPHA_HIDDEN : NAV_ALPHA_VISIBLE;
 
         Object wms = ReflectUtil.getObject(fDcWmService, dc);
         if (wms != null) {
@@ -634,6 +867,8 @@ public final class MainHook extends XposedModule {
     }
 
     private boolean isReturningToHomeOrRecents(Object transition, Object dp) throws Throwable {
+        boolean hasVisibleHomeTask = false;
+        boolean hasVisibleStandardTask = false;
         List<?> targets = (List<?>) ReflectUtil.getObject(fTransTargets, transition);
         if (targets != null) {
             for (int i = 0; i < targets.size(); i++) {
@@ -642,13 +877,19 @@ public final class MainHook extends XposedModule {
                 Object container = ReflectUtil.getObject(fChangeInfoContainer, ci);
                 if (container == null) continue;
                 Object task = mWcAsTask.invoke(container);
-                if (task != null && Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(task))) {
-                    // Exact match to AOSP Transition.legacyRestoreNavigationBarFromApp:
-                    // true when returning to Home/Recents, false when launching/returning to an App.
-                    return Boolean.TRUE.equals(mTaskIsVisibleRequested.invoke(task));
+                if (task == null) continue;
+                boolean vis = Boolean.TRUE.equals(mTaskIsVisibleRequested.invoke(task));
+                if (!vis) continue;
+                if (Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(task))) {
+                    hasVisibleHomeTask = true;
+                } else {
+                    hasVisibleStandardTask = true;
                 }
             }
         }
+        if (hasVisibleStandardTask) return false;
+        if (hasVisibleHomeTask) return true;
+
         if (dp != null) {
             Object win = ReflectUtil.getObject(fDpFocusedWindow, dp);
             if (win == null) {
@@ -661,182 +902,540 @@ public final class MainHook extends XposedModule {
         return false;
     }
 
-    // Hooks 4A & 4B: App-agnostic universal immersive gesture bar at the InsetsPolicy layer.
-    // Strips TYPE_NAVIGATION_BARS inset frame/attachedInsets for ALL application windows (1..1999,
-    // excluding Home/Recents, IME, and SystemUI >=2000) when in gesture navigation mode.
-    // No per-app detection, no whitelist, no targetSdk hacks: every app renders edge-to-edge behind
-    // the gesture pill while IME, Launcher dock, SystemUI, and gesture zones stay untouched.
-    private int hookUniversalImmersiveNavBarInsets(ClassLoader cl) {
+    // Hooks 4A & 4B (Route 1A): Drive HyperOS 4's native NavigationBarImmersiveController and
+    // SurfaceFlinger hardware pixel color sampling purely from system_server.
+    private int hookNativeNbiSfSampling(ClassLoader cl) {
         int installed = 0;
         try {
-            Class<?> clsInsetsPolicy = ReflectUtil.loadClass(cl, "com.android.server.wm.InsetsPolicy");
-            Class<?> clsWindowState = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowState");
-            Class<?> clsWindowToken = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowToken");
-            Class<?> clsInsetsState = ReflectUtil.loadClass(cl, "android.view.InsetsState");
-            Class<?> clsInsetsSource = ReflectUtil.loadClass(cl, "android.view.InsetsSource");
+            logNativeNbiSysProps(cl);
 
-            fIpDisplayContent = ReflectUtil.findField(clsInsetsPolicy, "mDisplayContent");
-            fIpPolicy = ReflectUtil.findField(clsInsetsPolicy, "mPolicy");
+            Class<?> clsNbiController = ReflectUtil.loadClass(cl, "com.android.nbi.MiuiNBIController");
+            fNbiContext = ReflectUtil.findField(clsNbiController, "mContext");
+            mNbiHasConfigForPackage = ReflectUtil.findMethod(clsNbiController, "hasNBIConfigForPackage", String.class);
 
-            cInsetsStateCopy = ReflectUtil.findConstructor(clsInsetsState, clsInsetsState);
-            cInsetsSourceCopy = ReflectUtil.findConstructor(clsInsetsSource, clsInsetsSource);
-
-            mIsSourceSize = ReflectUtil.findMethod(clsInsetsState, "sourceSize");
-            mIsSourceAt = ReflectUtil.findMethod(clsInsetsState, "sourceAt", int.class);
-            mIsAddSource = ReflectUtil.findMethod(clsInsetsState, "addSource", clsInsetsSource);
-
-            mSrcGetType = ReflectUtil.findMethod(clsInsetsSource, "getType");
-            mSrcGetFrame = ReflectUtil.findMethod(clsInsetsSource, "getFrame");
-            mSrcGetVisibleFrame = ReflectUtil.findMethod(clsInsetsSource, "getVisibleFrame");
-            mSrcSetFrame = ReflectUtil.findMethod(clsInsetsSource, "setFrame",
-                    int.class, int.class, int.class, int.class);
-            mSrcSetVisibleFrame = ReflectUtil.findMethod(clsInsetsSource, "setVisibleFrame", Rect.class);
-
-            // Android 17+ optional APIs on InsetsSource (gracefully resolved if present)
-            try {
-                mSrcGetAttachedInsets = ReflectUtil.findMethod(clsInsetsSource, "getAttachedInsets");
-                mSrcSetAttachedInsets = ReflectUtil.findMethod(clsInsetsSource, "setAttachedInsets", Insets.class);
-            } catch (NoSuchMethodException ignored) {
-                mSrcGetAttachedInsets = null;
-                mSrcSetAttachedInsets = null;
-            }
-            try {
-                mSrcSetBoundingRects = ReflectUtil.findMethod(clsInsetsSource, "setBoundingRects", Rect[].class);
-            } catch (NoSuchMethodException ignored) {
-                mSrcSetBoundingRects = null;
-            }
-            try {
-                fSrcInsetsBoundingRects = ReflectUtil.findField(clsInsetsSource, "mInsetsBoundingRects");
-            } catch (NoSuchFieldException ignored) {
-                fSrcInsetsBoundingRects = null;
-            }
-            try {
-                mSrcSetFlags = ReflectUtil.findMethod(clsInsetsSource, "setFlags", int.class, int.class);
-            } catch (NoSuchMethodException ignored) {
-                mSrcSetFlags = null;
-            }
-
-            Method mAdjustForWindow = ReflectUtil.findMethod(
-                    clsInsetsPolicy, "adjustInsetsForWindow", clsWindowState, clsInsetsState, boolean.class);
-            hook(mAdjustForWindow)
-                    .setId("universal_immersive_insets_window")
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        Object result = chain.proceed();
-                        if (result == null) return null;
-                        try {
-                            Object policy = chain.getThisObject();
-                            Object targetWin = chain.getArg(0);
-                            if (shouldStripNavBarInsetsForWindow(policy, targetWin)) {
-                                return stripNavBarInsets(result, true);
-                            }
-                        } catch (Throwable t) {
-                            warn("universal_immersive_insets_window error: " + t.getMessage());
-                        }
-                        return result;
-                    });
-            info("hook installed: InsetsPolicy.adjustInsetsForWindow (universal immersive)");
-            installed++;
-
-            Method mGetForMetrics = ReflectUtil.findMethod(
-                    clsInsetsPolicy, "getInsetsForWindowMetrics", clsWindowToken, clsInsetsState);
-            hook(mGetForMetrics)
-                    .setId("universal_immersive_insets_metrics")
+            Method mGetSystemRules = ReflectUtil.findMethod(clsNbiController, "getSystemNBIRules", String.class);
+            hook(mGetSystemRules)
+                    .setId("nbi_system_rules")
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         Object res = chain.proceed();
                         try {
-                            Object policy = chain.getThisObject();
-                            Object token = chain.getArg(0);
-                            Object outState = chain.getArg(1);
-                            if (outState != null && shouldStripNavBarInsetsForToken(policy, token)) {
-                                stripNavBarInsets(outState, false);
+                            Object controller = chain.getThisObject();
+                            Object arg0 = chain.getArg(0);
+                            if (!(arg0 instanceof String)) return res;
+                            String pkgName = (String) arg0;
+                            if (pkgName.isEmpty()) return res;
+
+                            Bundle bundle = (res instanceof Bundle) ? (Bundle) res : null;
+                            if (bundle != null && !bundle.isEmpty()) {
+                                if (bundle.getBoolean("enable", false) && isThirdPartyPackage(controller, pkgName)) {
+                                    String existingVer = bundle.getString("versionCode", "");
+                                    String existingRules = bundle.getString("activityRules", "");
+                                    String mergedRules = mergeDefaultWildcardRule(existingRules);
+                                    boolean verChanged = existingVer != null && !existingVer.isEmpty();
+                                    boolean rulesChanged = mergedRules != null && !mergedRules.equals(existingRules);
+                                    if (verChanged || rulesChanged) {
+                                        Bundle patched = new Bundle(bundle);
+                                        patched.putString("versionCode", "");
+                                        if (mergedRules != null) {
+                                            patched.putString("activityRules", mergedRules);
+                                        }
+                                        return patched;
+                                    }
+                                }
+                                return res;
+                            }
+
+                            if (!isThirdPartyPackage(controller, pkgName)) {
+                                return res;
+                            }
+
+                            Bundle defaultBundle = new Bundle();
+                            defaultBundle.putBoolean("enable", true);
+                            defaultBundle.putString("versionCode", "");
+                            defaultBundle.putString("activityRules", DEFAULT_SF_ACTIVITY_RULES_JSON);
+                            return defaultBundle;
+                        } catch (Throwable t) {
+                            warn("nbi_system_rules error: " + t.getMessage());
+                            return res;
+                        }
+                    });
+            info("hook installed: MiuiNBIController.getSystemNBIRules (Route 1A native NBI + SF sampling)");
+            installed++;
+
+            Method mIsEnable = ReflectUtil.findMethod(clsNbiController, "isEnableNavigationBarImmersive", String.class);
+            hook(mIsEnable)
+                    .setId("nbi_enable_query")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object res = chain.proceed();
+                        if (Boolean.TRUE.equals(res)) return Boolean.TRUE;
+                        try {
+                            Object controller = chain.getThisObject();
+                            Object arg0 = chain.getArg(0);
+                            if (!(arg0 instanceof String)) return res;
+                            String pkgName = (String) arg0;
+                            if (pkgName.isEmpty()) return res;
+                            if (Boolean.TRUE.equals(mNbiHasConfigForPackage.invoke(controller, pkgName))) {
+                                return res;
+                            }
+                            if (isThirdPartyPackage(controller, pkgName)) {
+                                return Boolean.TRUE;
                             }
                         } catch (Throwable t) {
-                            warn("universal_immersive_insets_metrics error: " + t.getMessage());
+                            warn("nbi_enable_query error: " + t.getMessage());
                         }
                         return res;
                     });
-            info("hook installed: InsetsPolicy.getInsetsForWindowMetrics (universal immersive)");
+            info("hook installed: MiuiNBIController.isEnableNavigationBarImmersive (Route 1A fallback)");
             installed++;
         } catch (Throwable t) {
-            error("hookUniversalImmersiveNavBarInsets failed", t);
+            error("hookNativeNbiSfSampling failed", t);
         }
         return installed;
     }
 
-    private boolean isGestureNavOnDefaultDisplay(Object insetsPolicy) throws Throwable {
-        if (insetsPolicy == null) return false;
-        Object dc = ReflectUtil.getObject(fIpDisplayContent, insetsPolicy);
-        if (dc == null || !ReflectUtil.getBoolean(fDcIsDefaultDisplay, dc)) return false;
-        Object dp = ReflectUtil.getObject(fIpPolicy, insetsPolicy);
-        if (dp == null) return false;
-        if (ReflectUtil.getInt(fDpNavBarOpacityMode, dp) == NAV_BAR_OPACITY_FORCE_TRANSPARENT) {
+    private void logNativeNbiSysProps(ClassLoader cl) {
+        try {
+            Class<?> clsSysProps = ReflectUtil.loadClass(cl, "android.os.SystemProperties");
+            Method mGetBool = ReflectUtil.findMethod(clsSysProps, "getBoolean", String.class, boolean.class);
+            boolean sfEnabled = Boolean.TRUE.equals(mGetBool.invoke(null, "persist.navcolor.sf_sampling", Boolean.TRUE));
+            boolean cloudEnabled = Boolean.TRUE.equals(mGetBool.invoke(null, "persist.navcolor.cloud", Boolean.TRUE));
+            info("native NBI sysprops: persist.navcolor.sf_sampling=" + sfEnabled
+                    + " persist.navcolor.cloud=" + cloudEnabled);
+        } catch (Throwable t) {
+            warn("unable to read persist.navcolor.* sysprops: " + t.getMessage());
+        }
+    }
+
+    private boolean isThirdPartyPackage(Object controller, String pkgName) {
+        if (controller == null || pkgName == null || pkgName.isEmpty()) return false;
+        try {
+            Context ctx = (Context) ReflectUtil.getObject(fNbiContext, controller);
+            if (ctx == null) return false;
+            PackageManager pm = ctx.getPackageManager();
+            if (pm == null) return false;
+            ApplicationInfo ai = pm.getApplicationInfo(pkgName, 0);
+            if (ai == null) return false;
+            int appId = ai.uid % PER_USER_RANGE;
+            return appId >= FIRST_APPLICATION_UID && (ai.flags & ApplicationInfo.FLAG_SYSTEM) == 0;
+        } catch (PackageManager.NameNotFoundException ignored) {
+            return false;
+        } catch (Throwable t) {
+            warn("isThirdPartyPackage error for " + pkgName + ": " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static String mergeDefaultWildcardRule(String existingRulesJson) {
+        if (existingRulesJson == null || existingRulesJson.trim().isEmpty()) {
+            return DEFAULT_SF_ACTIVITY_RULES_JSON;
+        }
+        try {
+            JSONObject obj = new JSONObject(existingRulesJson);
+            if (obj.has("*")) {
+                return existingRulesJson;
+            }
+            JSONObject wildcard = new JSONObject();
+            wildcard.put("mode", -1);
+            wildcard.put("sf_sampling_mode", 1);
+            wildcard.put("dialogMode", 1);
+            wildcard.put("popupMode", 1);
+            wildcard.put("appNavColorDisabled", 1);
+            obj.put("*", wildcard);
+            return obj.toString();
+        } catch (Throwable ignored) {
+            return existingRulesJson;
+        }
+    }
+
+    // ============================================================================================
+    // PART 2: com.android.systemui hooks (instant pre-tint, 100ms tint duration, anti-white-flash)
+    // ============================================================================================
+
+    private void installSystemUiHooks(ClassLoader cl) {
+        int ok = 0;
+        try {
+            Class<?> clsNbt = ReflectUtil.loadClass(cl, "com.android.systemui.navigationbar.views.NavigationBarTransitions");
+            Class<?> clsBarTrans = ReflectUtil.loadClass(cl, "com.android.systemui.shared.statusbar.phone.BarTransitions");
+            clsSysUiNavBar = ReflectUtil.loadClass(cl, "com.android.systemui.navigationbar.views.NavigationBar");
+            Class<?> clsLbtc = ReflectUtil.loadClass(cl, "com.android.systemui.statusbar.phone.LightBarTransitionsController");
+            Class<?> clsRsh = ReflectUtil.loadClass(cl, "com.android.wm.shell.shared.handles.RegionSamplingHelper");
+
+            fNbtNavBarMode = ReflectUtil.findField(clsNbt, "mNavBarMode");
+            fNbtListeners = ReflectUtil.findField(clsNbt, "mListeners");
+            fNbtLightTransCtrl = ReflectUtil.findField(clsNbt, "mLightTransitionsController");
+            fNbNavBarTransitions = ReflectUtil.findField(clsSysUiNavBar, "mNavigationBarTransitions");
+            fNbRegionSamplingHelper = ReflectUtil.findField(clsSysUiNavBar, "mRegionSamplingHelper");
+            fNbSamplingBounds = ReflectUtil.findField(clsSysUiNavBar, "mSamplingBounds");
+            fNbNavBarMode = ReflectUtil.findField(clsSysUiNavBar, "mNavBarMode");
+
+            mBarApplyModeBackground = ReflectUtil.findMethod(clsBarTrans, "applyModeBackground", int.class, boolean.class);
+            mNbtApplyLightsOut = ReflectUtil.findMethod(clsNbt, "applyLightsOut", boolean.class, boolean.class);
+            mRshStart = ReflectUtil.findMethod(clsRsh, "start", Rect.class);
+            mLbtcSetIconsDark = ReflectUtil.findMethod(clsLbtc, "setIconsDark", boolean.class, boolean.class, boolean.class);
+
+            // SysUI Hook 1: Shorten gestural pill tint animation duration from 400ms -> 100ms
+            Method mGetTintDur = ReflectUtil.findMethod(clsNbt, "getTintAnimationDuration");
+            hook(mGetTintDur)
+                    .setId("sysui_tint_duration")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object res = chain.proceed();
+                        if (res instanceof Integer && ((Integer) res) > 120) {
+                            return GESTURAL_TINT_DURATION_MS;
+                        }
+                        return res;
+                    });
+            info("sysui hook installed: NavigationBarTransitions.getTintAnimationDuration (400ms -> 100ms)");
+            ok++;
+
+            // SysUI Hook 2: Prevent MODE_OPAQUE / MODE_SEMI_TRANSPARENT in gestural mode from
+            // stopping RegionSamplingHelper & hard-resetting pill to white (fixes Black->White->Black),
+            // and never restart RegionSamplingHelper mid-transition while luma sampling is paused.
+            Method mOnTransition = ReflectUtil.findMethod(clsNbt, "onTransition", int.class, int.class, boolean.class);
+            hook(mOnTransition)
+                    .setId("sysui_anti_opaque_white_reset")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            Object nbt = chain.getThisObject();
+                            if (nbt != null && ReflectUtil.getInt(fNbtNavBarMode, nbt) == NAV_BAR_MODE_GESTURAL) {
+                                int newMode = (Integer) chain.getArg(1);
+                                boolean animate = Boolean.TRUE.equals(chain.getArg(2));
+                                mBarApplyModeBackground.invoke(nbt, newMode, animate);
+                                mNbtApplyLightsOut.invoke(nbt, animate, Boolean.FALSE);
+
+                                // Only keep sampling active when allowed by system_server (not mid-transition).
+                                // Never stop sampling or blast setIconsDark(false, false, false) on transient
+                                // MODE_OPAQUE (4) / MODE_SEMI_TRANSPARENT (1) bar mode changes in gestural mode.
+                                if (isLumaSamplingCurrentlyAllowed()
+                                        && newMode != BAR_MODE_OPAQUE
+                                        && newMode != BAR_MODE_SEMI_TRANSPARENT) {
+                                    restartSamplingListeners(nbt);
+                                }
+                                return null;
+                            }
+                        } catch (Throwable t) {
+                            warn("sysui_anti_opaque_white_reset fallback: " + t.getMessage());
+                        }
+                        return chain.proceed();
+                    });
+            info("sysui hook installed: NavigationBarTransitions.onTransition (anti-white-flash)");
+            ok++;
+
+            // SysUI Hook 3A: Track luma sampling pause/resume sent by system_server during transitions
+            Method mSetLuma = findLumaSamplingMethod(cl);
+            if (mSetLuma != null) {
+                hook(mSetLuma)
+                        .setId("sysui_track_luma_sampling")
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            try {
+                                int displayId = (Integer) chain.getArg(0);
+                                boolean enable = Boolean.TRUE.equals(chain.getArg(1));
+                                if (displayId == 0) {
+                                    mLumaSamplingAllowed = enable;
+                                    mLumaPausedUptimeMs = enable ? 0L : SystemClock.uptimeMillis();
+                                }
+                            } catch (Throwable t) {
+                                warn("sysui_track_luma_sampling error: " + t.getMessage());
+                            }
+                            return chain.proceed();
+                        });
+                info("sysui hook installed: " + mSetLuma.getDeclaringClass().getSimpleName()
+                        + ".setNavigationBarLumaSamplingEnabled");
+                ok++;
+            }
+
+            // SysUI Hook 3B: Cache real hardware-sampled pill color per settled app & drop stale
+            // mid-transition callbacks while luma sampling is paused.
+            Method mOnRegionDarkness = findSamplingCallbackMethod(cl);
+            if (mOnRegionDarkness != null) {
+                hook(mOnRegionDarkness)
+                        .setId("sysui_sampling_cache_and_guard")
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            try {
+                                if (!isLumaSamplingCurrentlyAllowed()) {
+                                    // Drop late in-flight dark wallpaper callback during transition
+                                    return null;
+                                }
+                                boolean isRegionDark = Boolean.TRUE.equals(chain.getArg(0));
+                                String pkg = mCurrentSysUiPkg;
+                                if (pkg != null && !pkg.isEmpty() && !PKG_HOME.equals(pkg)) {
+                                    mLastSettledDarkByPkg.put(pkg, !isRegionDark);
+                                }
+                            } catch (Throwable t) {
+                                warn("sysui_sampling_cache_and_guard error: " + t.getMessage());
+                            }
+                            return chain.proceed();
+                        });
+                info("sysui hook installed: " + mOnRegionDarkness.getDeclaringClass().getSimpleName()
+                        + ".onRegionDarknessChanged");
+                ok++;
+            }
+
+            // SysUI Hook 4: Instant 0ms pre-tint on App launch using LIGHT_NAVIGATION_BARS / settled cache
+            // so a pill resting white on dark Home wallpaper never appears white-on-white when opening a light App.
+            Method mOnSysBarAttrs = ReflectUtil.findMethodByName(clsSysUiNavBar, "onSystemBarAttributesChanged", 8);
+            hook(mOnSysBarAttrs)
+                    .setId("sysui_launch_pretint")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object res = chain.proceed();
+                        try {
+                            onAfterSystemBarAttributesChanged(
+                                    chain.getThisObject(),
+                                    (Integer) chain.getArg(0),
+                                    (Integer) chain.getArg(1),
+                                    Boolean.TRUE.equals(chain.getArg(3)),
+                                    (String) chain.getArg(6));
+                        } catch (Throwable t) {
+                            warn("sysui_launch_pretint error: " + t.getMessage());
+                        }
+                        return res;
+                    });
+            info("sysui hook installed: NavigationBar.onSystemBarAttributesChanged (0ms launch pre-tint)");
+            ok++;
+        } catch (Throwable t) {
+            error("installSystemUiHooks failed", t);
+        }
+        info("SystemUI hook installation finished: " + ok + "/5 active");
+    }
+
+    private boolean isLumaSamplingCurrentlyAllowed() {
+        if (mLumaSamplingAllowed) return true;
+        long pausedAt = mLumaPausedUptimeMs;
+        if (pausedAt > 0L && (SystemClock.uptimeMillis() - pausedAt) > SYSUI_LUMA_PAUSE_SAFETY_TTL_MS) {
+            mLumaSamplingAllowed = true;
+            mLumaPausedUptimeMs = 0L;
             return true;
         }
-        return Boolean.TRUE.equals(mDpHasSideGestures.invoke(dp));
+        return false;
     }
 
-    private boolean shouldStripNavBarInsetsForWindow(Object insetsPolicy, Object targetWin) throws Throwable {
-        if (targetWin == null || !isGestureNavOnDefaultDisplay(insetsPolicy)) return false;
-        if (ReflectUtil.getBoolean(fWsIsImWindow, targetWin)) return false;
-        WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) ReflectUtil.getObject(fWsAttrs, targetWin);
-        if (attrs == null) return false;
-        int type = attrs.type;
-        if (type < FIRST_APPLICATION_WINDOW || type > LAST_SUB_WINDOW) return false;
-        return !Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(targetWin));
-    }
-
-    private boolean shouldStripNavBarInsetsForToken(Object insetsPolicy, Object token) throws Throwable {
-        if (token == null || !isGestureNavOnDefaultDisplay(insetsPolicy)) return false;
-        int windowType = ReflectUtil.getInt(fWtWindowType, token);
-        if (windowType < FIRST_APPLICATION_WINDOW || windowType > LAST_SUB_WINDOW) return false;
-        return !Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(token));
-    }
-
-    private Object stripNavBarInsets(Object state, boolean cloneStateBeforeMutate) throws Throwable {
-        int size = (Integer) mIsSourceSize.invoke(state);
-        if (size <= 0) return state;
-
-        Object out = state;
-        boolean stateCloned = !cloneStateBeforeMutate;
-        for (int i = size - 1; i >= 0; i--) {
-            Object src = mIsSourceAt.invoke(out, i);
-            if (src == null) continue;
-            int type = (Integer) mSrcGetType.invoke(src);
-            if (type != INSETS_TYPE_NAVIGATION_BARS) continue;
-
-            Rect frame = (Rect) mSrcGetFrame.invoke(src);
-            Rect visFrame = (Rect) mSrcGetVisibleFrame.invoke(src);
-            Object attached = mSrcGetAttachedInsets != null ? mSrcGetAttachedInsets.invoke(src) : null;
-            boolean alreadyZero = (frame == null || frame.isEmpty())
-                    && (visFrame == null || visFrame.isEmpty())
-                    && (attached == null || Insets.NONE.equals(attached));
-            if (alreadyZero) continue;
-
-            if (!stateCloned) {
-                out = cInsetsStateCopy.newInstance(out);
-                stateCloned = true;
+    private void restartSamplingListeners(Object nbt) throws Throwable {
+        Object listenersObj = ReflectUtil.getObject(fNbtListeners, nbt);
+        if (!(listenersObj instanceof List)) return;
+        List<?> listeners = (List<?>) listenersObj;
+        for (int i = 0; i < listeners.size(); i++) {
+            Object listener = listeners.get(i);
+            if (listener == null) continue;
+            Object nb = extractNavigationBarFromListener(listener);
+            if (nb == null) continue;
+            Object rsh = ReflectUtil.getObject(fNbRegionSamplingHelper, nb);
+            Object bounds = ReflectUtil.getObject(fNbSamplingBounds, nb);
+            if (rsh != null && bounds instanceof Rect) {
+                mRshStart.invoke(rsh, bounds);
             }
-            Object copy = cInsetsSourceCopy.newInstance(src);
-            mSrcSetFrame.invoke(copy, 0, 0, 0, 0);
-            mSrcSetVisibleFrame.invoke(copy, (Object) null);
-            if (mSrcSetAttachedInsets != null) {
-                mSrcSetAttachedInsets.invoke(copy, (Object) null);
-            }
-            if (mSrcSetBoundingRects != null) {
-                mSrcSetBoundingRects.invoke(copy, (Object) null);
-            }
-            if (fSrcInsetsBoundingRects != null) {
-                fSrcInsetsBoundingRects.set(copy, null);
-            }
-            if (mSrcSetFlags != null) {
-                mSrcSetFlags.invoke(copy, INSETS_FLAG_SUPPRESS_SCRIM,
-                        INSETS_FLAG_SUPPRESS_SCRIM | INSETS_FLAG_FORCE_CONSUMING);
-            }
-            mIsAddSource.invoke(out, copy);
         }
-        return out;
+    }
+
+    private Object extractNavigationBarFromListener(Object listener) {
+        for (Field f : listener.getClass().getDeclaredFields()) {
+            try {
+                f.setAccessible(true);
+                Object val = f.get(listener);
+                if (val != null && clsSysUiNavBar.isInstance(val)) {
+                    return val;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private Method findLumaSamplingMethod(ClassLoader cl) {
+        try {
+            Class<?> clsCb = ReflectUtil.loadClass(
+                    cl, "com.android.systemui.navigationbar.NavigationBarControllerImpl$1");
+            return ReflectUtil.findMethod(clsCb, "setNavigationBarLumaSamplingEnabled", int.class, boolean.class);
+        } catch (Throwable ignored) {
+        }
+        try {
+            Class<?> clsCq = ReflectUtil.loadClass(cl, "com.android.systemui.statusbar.CommandQueue");
+            return ReflectUtil.findMethod(clsCq, "setNavigationBarLumaSamplingEnabled", int.class, boolean.class);
+        } catch (Throwable t) {
+            warn("findLumaSamplingMethod failed: " + t.getMessage());
+            return null;
+        }
+    }
+
+    private Method findSamplingCallbackMethod(ClassLoader cl) {
+        try {
+            Class<?> clsCb = ReflectUtil.loadClass(
+                    cl, "com.android.systemui.navigationbar.views.NavigationBar$9");
+            return ReflectUtil.findMethod(clsCb, "onRegionDarknessChanged", boolean.class);
+        } catch (Throwable ignored) {
+        }
+        // Fallback: probe NavigationBar$1..$20 for RegionSamplingHelper$SamplingCallback
+        for (int i = 1; i <= 20; i++) {
+            try {
+                Class<?> c = ReflectUtil.loadClass(
+                        cl, "com.android.systemui.navigationbar.views.NavigationBar$" + i);
+                return ReflectUtil.findMethod(c, "onRegionDarknessChanged", boolean.class);
+            } catch (Throwable ignored) {
+            }
+        }
+        warn("findSamplingCallbackMethod failed: NavigationBar$* callback not found");
+        return null;
+    }
+
+    private void onAfterSystemBarAttributesChanged(
+            Object navBar, int displayId, int appearance, boolean navbarColorManagedByIme, String pkg)
+            throws Throwable {
+        if (navBar == null || displayId != 0) return;
+        if (ReflectUtil.getInt(fNbNavBarMode, navBar) != NAV_BAR_MODE_GESTURAL) return;
+        if (pkg == null || pkg.isEmpty()) return;
+
+        String prevPkg = mCurrentSysUiPkg;
+        mCurrentSysUiPkg = pkg;
+
+        if (PKG_HOME.equals(pkg)) {
+            mPreTintAppliedDark = null;
+            return;
+        }
+
+        boolean isNewAppEntry = !pkg.equals(prevPkg);
+        long now = SystemClock.uptimeMillis();
+        if (isNewAppEntry) {
+            mCurrentAppEntryUptimeMs = now;
+            mPreTintAppliedDark = null;
+        }
+
+        boolean inLaunchWindow = !isLumaSamplingCurrentlyAllowed()
+                || (now - mCurrentAppEntryUptimeMs) < SYSUI_LAUNCH_PRETINT_WINDOW_MS;
+        if (!inLaunchWindow) return;
+
+        boolean lightNav = (appearance & WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS) != 0;
+        boolean lightStatus = (appearance & WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS) != 0;
+
+        Boolean wantDark = null;
+        if (lightNav && !navbarColorManagedByIme) {
+            // App explicitly declared light nav bar -> instant dark (black) pill
+            wantDark = Boolean.TRUE;
+        } else if (isNewAppEntry) {
+            // On first attribute event for this app, prefer real hardware-sampled settled color cache
+            Boolean cached = mLastSettledDarkByPkg.get(pkg);
+            if (cached != null) {
+                wantDark = cached;
+            } else if (lightStatus && !navbarColorManagedByIme) {
+                // First-ever launch of a light-themed app before sampling cache exists
+                wantDark = Boolean.TRUE;
+            }
+        }
+
+        if (wantDark == null) return;
+        // Anti-bounce: never flip TRUE -> FALSE mid-launch on transient LIGHT_NAVIGATION_BARS drops
+        if (Boolean.TRUE.equals(mPreTintAppliedDark) && !wantDark) return;
+        if (wantDark.equals(mPreTintAppliedDark)) return;
+
+        Object nbt = ReflectUtil.getObject(fNbNavBarTransitions, navBar);
+        if (nbt == null) return;
+        Object lbtc = ReflectUtil.getObject(fNbtLightTransCtrl, nbt);
+        if (lbtc == null) return;
+
+        mLbtcSetIconsDark.invoke(lbtc, wantDark, Boolean.FALSE, Boolean.FALSE);
+        mPreTintAppliedDark = wantDark;
+    }
+
+    // ============================================================================================
+    // PART 3: Opt-in App-process E2E bypass & NBI init (unchanged, only for explicitly scoped apps)
+    // ============================================================================================
+
+    private void installOptInAppHooks(ClassLoader cl, String pkg) {
+        int ok = 0;
+        try {
+            Class<?> clsPhoneWindow = ReflectUtil.loadClass(cl, "com.android.internal.policy.PhoneWindow");
+            Class<?> clsDecorView = ReflectUtil.loadClass(cl, "com.android.internal.policy.DecorView");
+            Class<?> clsDecorImmersive = ReflectUtil.loadClass(cl, "com.android.internal.policy.DecorViewImmersiveImpl");
+
+            mDecorGetPhoneWindow = ReflectUtil.findMethod(clsDecorView, "getPhoneWindow");
+            fPwEdgeToEdgeEnforced = ReflectUtil.findField(clsPhoneWindow, "mEdgeToEdgeEnforced");
+
+            try {
+                Class<?> clsNbiStub = ReflectUtil.loadClass(cl, "com.miui.nbi.MiuiNBIManagerStub");
+                Class<?> clsNbiImpl = ReflectUtil.loadClass(cl, "com.android.internal.policy.MiuiNBIManagerImpl");
+                mNbiStubGetInstance = ReflectUtil.findMethod(clsNbiStub, "getInstance");
+                mNbiStubIsEnable = ReflectUtil.findMethod(clsNbiStub, "isNBIEnable", Context.class);
+                mNbiStubInit = ReflectUtil.findMethod(clsNbiStub, "init", Context.class);
+                fNbiImplIsEnable = ReflectUtil.findField(clsNbiImpl, "mIsNBIEnable");
+                fNbiImplActivityRules = ReflectUtil.findField(clsNbiImpl, "mActivityRules");
+                mNbiImplParseActivityRules = ReflectUtil.findMethod(clsNbiImpl, "parseActivityRules", String.class);
+                mNbiImplRegisterGlobalObservers = ReflectUtil.findMethod(
+                        clsNbiImpl, "registerGlobalObserversIfNeeded", Context.class);
+            } catch (Throwable t) {
+                warn("opt-in NBI impl reflection partial: " + t.getMessage());
+            }
+
+            Method mIsE2eEnforced = ReflectUtil.findMethod(
+                    clsPhoneWindow, "isEdgeToEdgeEnforced",
+                    ApplicationInfo.class, boolean.class, TypedArray.class);
+            hook(mIsE2eEnforced)
+                    .setId("app_bypass_e2e")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> Boolean.FALSE);
+            info("opt-in app hook installed [" + pkg + "]: PhoneWindow.isEdgeToEdgeEnforced -> false");
+            ok++;
+
+            Method mOnAttached = ReflectUtil.findMethod(
+                    clsDecorImmersive, "onAttachedToWindow", clsDecorView, Context.class);
+            hook(mOnAttached)
+                    .setId("app_nbi_attach")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            clearPhoneWindowEdgeToEdge(chain.getArg(0));
+                            ensureAppNbiReady(chain.getArg(1));
+                        } catch (Throwable t) {
+                            warn("app_nbi_attach prep error: " + t.getMessage());
+                        }
+                        return chain.proceed();
+                    });
+            info("opt-in app hook installed [" + pkg + "]: DecorViewImmersiveImpl.onAttachedToWindow");
+            ok++;
+        } catch (Throwable t) {
+            error("installOptInAppHooks failed for " + pkg, t);
+        }
+        info("opt-in app hook installation finished [" + pkg + "]: " + ok + "/2 active");
+    }
+
+    private void clearPhoneWindowEdgeToEdge(Object decorView) throws Throwable {
+        if (decorView == null || mDecorGetPhoneWindow == null || fPwEdgeToEdgeEnforced == null) return;
+        Object pw = mDecorGetPhoneWindow.invoke(decorView);
+        if (pw != null) {
+            ReflectUtil.setBoolean(fPwEdgeToEdgeEnforced, pw, false);
+        }
+    }
+
+    private void ensureAppNbiReady(Object ctxObj) throws Throwable {
+        if (!(ctxObj instanceof Context) || mNbiStubGetInstance == null) return;
+        Context ctx = (Context) ctxObj;
+        Object nbi = mNbiStubGetInstance.invoke(null);
+        if (nbi == null) return;
+
+        boolean enabled = mNbiStubIsEnable != null && Boolean.TRUE.equals(mNbiStubIsEnable.invoke(nbi, ctx));
+        if (!enabled && mNbiStubInit != null) {
+            mNbiStubInit.invoke(nbi, ctx);
+            enabled = mNbiStubIsEnable != null && Boolean.TRUE.equals(mNbiStubIsEnable.invoke(nbi, ctx));
+        }
+
+        if (fNbiImplIsEnable != null && fNbiImplIsEnable.getDeclaringClass().isInstance(nbi)) {
+            if (!enabled) {
+                ReflectUtil.setBoolean(fNbiImplIsEnable, nbi, true);
+                if (mNbiImplRegisterGlobalObservers != null) {
+                    mNbiImplRegisterGlobalObservers.invoke(nbi, ctx);
+                }
+            }
+            if (fNbiImplActivityRules != null && mNbiImplParseActivityRules != null) {
+                Object rulesObj = ReflectUtil.getObject(fNbiImplActivityRules, nbi);
+                boolean hasWildcard = (rulesObj instanceof Map) && ((Map<?, ?>) rulesObj).containsKey("*");
+                if (!hasWildcard) {
+                    mNbiImplParseActivityRules.invoke(nbi, DEFAULT_SF_ACTIVITY_RULES_JSON);
+                }
+            }
+        }
     }
 
     private void info(String msg) {
