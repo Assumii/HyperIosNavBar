@@ -3,6 +3,7 @@ package com.bo.hyperiosnavbar;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.content.res.TypedArray;
 import android.graphics.Rect;
 import android.os.Bundle;
@@ -15,8 +16,6 @@ import android.view.WindowInsetsController;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
-import org.json.JSONObject;
-
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -27,7 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainHook extends XposedModule {
     private static final String TAG = "HyperIosNavBar";
-    private static final String VERSION = "v1.7.0";
+    private static final String VERSION = "v1.8.0";
 
     private static final String PKG_SYSTEMUI = "com.android.systemui";
     private static final String PKG_HOME = "com.miui.home";
@@ -73,6 +72,7 @@ public final class MainHook extends XposedModule {
 
     // ---- system_server runtime state ----
     private volatile WeakReference<Object> mAttachedOwner = new WeakReference<>(null);
+    private volatile WeakReference<Object> mAttachedTarget = new WeakReference<>(null);
     private volatile int mNavBarAlphaState = NAV_ALPHA_UNKNOWN;
 
     // ---- system_server cached reflection handles ----
@@ -143,8 +143,9 @@ public final class MainHook extends XposedModule {
     private volatile boolean mLumaSamplingAllowed = true;
     private volatile long mLumaPausedUptimeMs = 0L;
     private volatile String mCurrentSysUiPkg = null;
+    private volatile boolean mCurrentSysUiNight = false;
     private volatile long mCurrentAppEntryUptimeMs = 0L;
-    private volatile Boolean mPreTintAppliedDark = null;
+    private volatile boolean mPreTintLockedForEntry = false;
     private final ConcurrentHashMap<String, Boolean> mLastSettledDarkByPkg = new ConcurrentHashMap<>();
 
     private Class<?> clsSysUiNavBar;
@@ -155,6 +156,8 @@ public final class MainHook extends XposedModule {
     private Field fNbRegionSamplingHelper;
     private Field fNbSamplingBounds;
     private Field fNbNavBarMode;
+    private Field fNbContext;
+    private Field fLbtcDarkIntensity;
     private Method mBarApplyModeBackground;
     private Method mNbtApplyLightsOut;
     private Method mRshStart;
@@ -258,12 +261,15 @@ public final class MainHook extends XposedModule {
             }
         }
 
+        mAttachedOwner.clear();
+        mAttachedTarget.clear();
         mNavBarAlphaState = NAV_ALPHA_UNKNOWN;
         mLumaSamplingAllowed = true;
         mLumaPausedUptimeMs = 0L;
         mCurrentSysUiPkg = null;
+        mCurrentSysUiNight = false;
         mCurrentAppEntryUptimeMs = 0L;
-        mPreTintAppliedDark = null;
+        mPreTintLockedForEntry = false;
 
         if (param.isSystemServer()) {
             if (cl != null) {
@@ -479,6 +485,7 @@ public final class MainHook extends XposedModule {
         if (closingWC != null) {
             if (ReflectUtil.getBoolean(fTcNavBarAttached, controller)) {
                 mAttachedOwner = new WeakReference<>(transition);
+                mAttachedTarget = new WeakReference<>(closingWC);
                 ensureNavTokenAlphaOnPendingTx(dc, dp, 1.0f, false);
             }
             return;
@@ -551,6 +558,12 @@ public final class MainHook extends XposedModule {
     private boolean attachNavBarToOpeningContainerLocked(
             Object transition, Object controller, Object dc, Object dp, Object openingWC, boolean applyImmediately)
             throws Throwable {
+        if (mAttachedOwner.get() == transition
+                && mAttachedTarget.get() == openingWC
+                && ReflectUtil.getBoolean(fTcNavBarAttached, controller)) {
+            return false;
+        }
+
         Object navWindow = mDpGetNavigationBar.invoke(dp);
         if (navWindow == null) return false;
         Object navToken = ReflectUtil.getObject(fWsToken, navWindow);
@@ -565,6 +578,7 @@ public final class MainHook extends XposedModule {
 
         ReflectUtil.setBoolean(fTcNavBarAttached, controller, true);
         mAttachedOwner = new WeakReference<>(transition);
+        mAttachedTarget = new WeakReference<>(openingWC);
         mWtCancelAnimation.invoke(navToken);
 
         mScTxReparent.invoke(tx, navSc, topSc);
@@ -815,6 +829,7 @@ public final class MainHook extends XposedModule {
         Object dc = rwc != null ? mRwcGetDisplayContent.invoke(rwc, displayId) : null;
         if (dc == null) {
             mAttachedOwner.clear();
+            mAttachedTarget.clear();
             return false;
         }
 
@@ -823,6 +838,7 @@ public final class MainHook extends XposedModule {
         if (navWindow == null) {
             ReflectUtil.setBoolean(fTcNavBarAttached, controller, false);
             mAttachedOwner.clear();
+            mAttachedTarget.clear();
             mTransSendLumaSampling.invoke(transition, dc, Boolean.TRUE);
             return true;
         }
@@ -831,6 +847,7 @@ public final class MainHook extends XposedModule {
         if (navToken == null) {
             ReflectUtil.setBoolean(fTcNavBarAttached, controller, false);
             mAttachedOwner.clear();
+            mAttachedTarget.clear();
             mTransSendLumaSampling.invoke(transition, dc, Boolean.TRUE);
             mWsSetSurfaceTranslationY.invoke(navWindow, 0);
             return true;
@@ -842,6 +859,7 @@ public final class MainHook extends XposedModule {
         Object tx = mDcGetPendingTransaction.invoke(dc);
         if (tx == null || navSc == null || !navSc.isValid() || parentSc == null || !parentSc.isValid()) {
             mAttachedOwner.clear();
+            mAttachedTarget.clear();
             return false;
         }
 
@@ -849,6 +867,7 @@ public final class MainHook extends XposedModule {
 
         ReflectUtil.setBoolean(fTcNavBarAttached, controller, false);
         mAttachedOwner.clear();
+        mAttachedTarget.clear();
         mTransSendLumaSampling.invoke(transition, dc, Boolean.TRUE);
         mWsSetSurfaceTranslationY.invoke(navWindow, 0);
         mWtCancelAnimation.invoke(navToken);
@@ -927,22 +946,9 @@ public final class MainHook extends XposedModule {
                             if (pkgName.isEmpty()) return res;
 
                             Bundle bundle = (res instanceof Bundle) ? (Bundle) res : null;
+                            // Respect Xiaomi official NBI rules verbatim when a package is configured
+                            // (including per-Activity rules, disableVersionCode, or explicit enable=false).
                             if (bundle != null && !bundle.isEmpty()) {
-                                if (bundle.getBoolean("enable", false) && isThirdPartyPackage(controller, pkgName)) {
-                                    String existingVer = bundle.getString("versionCode", "");
-                                    String existingRules = bundle.getString("activityRules", "");
-                                    String mergedRules = mergeDefaultWildcardRule(existingRules);
-                                    boolean verChanged = existingVer != null && !existingVer.isEmpty();
-                                    boolean rulesChanged = mergedRules != null && !mergedRules.equals(existingRules);
-                                    if (verChanged || rulesChanged) {
-                                        Bundle patched = new Bundle(bundle);
-                                        patched.putString("versionCode", "");
-                                        if (mergedRules != null) {
-                                            patched.putString("activityRules", mergedRules);
-                                        }
-                                        return patched;
-                                    }
-                                }
                                 return res;
                             }
 
@@ -950,6 +956,11 @@ public final class MainHook extends XposedModule {
                                 return res;
                             }
 
+                            // For unadapted third-party packages not in Xiaomi's official table:
+                            // preserve 65px safe area (mode=-1) and enable SurfaceFlinger sampling
+                            // 2px above the safe area (sf_sampling_mode=1). Apps that already implement
+                            // their own immersive/E2E layout are skipped natively by DecorViewImmersiveImpl
+                            // and NavigationBarImmersiveController.isNavBarHidden().
                             Bundle defaultBundle = new Bundle();
                             defaultBundle.putBoolean("enable", true);
                             defaultBundle.putString("versionCode", "");
@@ -1027,28 +1038,6 @@ public final class MainHook extends XposedModule {
         }
     }
 
-    private static String mergeDefaultWildcardRule(String existingRulesJson) {
-        if (existingRulesJson == null || existingRulesJson.trim().isEmpty()) {
-            return DEFAULT_SF_ACTIVITY_RULES_JSON;
-        }
-        try {
-            JSONObject obj = new JSONObject(existingRulesJson);
-            if (obj.has("*")) {
-                return existingRulesJson;
-            }
-            JSONObject wildcard = new JSONObject();
-            wildcard.put("mode", -1);
-            wildcard.put("sf_sampling_mode", 1);
-            wildcard.put("dialogMode", 1);
-            wildcard.put("popupMode", 1);
-            wildcard.put("appNavColorDisabled", 1);
-            obj.put("*", wildcard);
-            return obj.toString();
-        } catch (Throwable ignored) {
-            return existingRulesJson;
-        }
-    }
-
     // ============================================================================================
     // PART 2: com.android.systemui hooks (instant pre-tint, 100ms tint duration, anti-white-flash)
     // ============================================================================================
@@ -1069,6 +1058,16 @@ public final class MainHook extends XposedModule {
             fNbRegionSamplingHelper = ReflectUtil.findField(clsSysUiNavBar, "mRegionSamplingHelper");
             fNbSamplingBounds = ReflectUtil.findField(clsSysUiNavBar, "mSamplingBounds");
             fNbNavBarMode = ReflectUtil.findField(clsSysUiNavBar, "mNavBarMode");
+            try {
+                fNbContext = ReflectUtil.findField(clsSysUiNavBar, "mContext");
+            } catch (Throwable t) {
+                warn("NavigationBar.mContext unavailable: " + t.getMessage());
+            }
+            try {
+                fLbtcDarkIntensity = ReflectUtil.findField(clsLbtc, "mDarkIntensity");
+            } catch (Throwable t) {
+                warn("LightBarTransitionsController.mDarkIntensity unavailable: " + t.getMessage());
+            }
 
             mBarApplyModeBackground = ReflectUtil.findMethod(clsBarTrans, "applyModeBackground", int.class, boolean.class);
             mNbtApplyLightsOut = ReflectUtil.findMethod(clsNbt, "applyLightsOut", boolean.class, boolean.class);
@@ -1164,7 +1163,8 @@ public final class MainHook extends XposedModule {
                                 boolean isRegionDark = Boolean.TRUE.equals(chain.getArg(0));
                                 String pkg = mCurrentSysUiPkg;
                                 if (pkg != null && !pkg.isEmpty() && !PKG_HOME.equals(pkg)) {
-                                    mLastSettledDarkByPkg.put(pkg, !isRegionDark);
+                                    mLastSettledDarkByPkg.put(
+                                            buildTintCacheKey(pkg, mCurrentSysUiNight), !isRegionDark);
                                 }
                             } catch (Throwable t) {
                                 warn("sysui_sampling_cache_and_guard error: " + t.getMessage());
@@ -1282,6 +1282,25 @@ public final class MainHook extends XposedModule {
         return null;
     }
 
+    private static String buildTintCacheKey(String pkg, boolean nightMode) {
+        return pkg + (nightMode ? "#dark" : "#light");
+    }
+
+    private boolean isNightMode(Object navBar) {
+        if (navBar == null || fNbContext == null) return mCurrentSysUiNight;
+        try {
+            Object ctxObj = ReflectUtil.getObject(fNbContext, navBar);
+            if (ctxObj instanceof Context) {
+                int uiMode = ((Context) ctxObj).getResources().getConfiguration().uiMode;
+                boolean night = (uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+                mCurrentSysUiNight = night;
+                return night;
+            }
+        } catch (Throwable ignored) {
+        }
+        return mCurrentSysUiNight;
+    }
+
     private void onAfterSystemBarAttributesChanged(
             Object navBar, int displayId, int appearance, boolean navbarColorManagedByIme, String pkg)
             throws Throwable {
@@ -1289,11 +1308,12 @@ public final class MainHook extends XposedModule {
         if (ReflectUtil.getInt(fNbNavBarMode, navBar) != NAV_BAR_MODE_GESTURAL) return;
         if (pkg == null || pkg.isEmpty()) return;
 
+        boolean nightMode = isNightMode(navBar);
         String prevPkg = mCurrentSysUiPkg;
         mCurrentSysUiPkg = pkg;
 
         if (PKG_HOME.equals(pkg)) {
-            mPreTintAppliedDark = null;
+            mPreTintLockedForEntry = false;
             return;
         }
 
@@ -1301,43 +1321,49 @@ public final class MainHook extends XposedModule {
         long now = SystemClock.uptimeMillis();
         if (isNewAppEntry) {
             mCurrentAppEntryUptimeMs = now;
-            mPreTintAppliedDark = null;
+            mPreTintLockedForEntry = false;
         }
+
+        // Single-shot per app entry: never flip pill color back and forth across subsequent
+        // StartingWindow/MainActivity attribute updates during the same launch.
+        if (mPreTintLockedForEntry) return;
 
         boolean inLaunchWindow = !isLumaSamplingCurrentlyAllowed()
                 || (now - mCurrentAppEntryUptimeMs) < SYSUI_LAUNCH_PRETINT_WINDOW_MS;
         if (!inLaunchWindow) return;
 
-        boolean lightNav = (appearance & WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS) != 0;
-        boolean lightStatus = (appearance & WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS) != 0;
+        mPreTintLockedForEntry = true;
 
+        // Priority 1: Real hardware-sampled color cache (keyed by package + day/night mode).
+        // Never let legacy/stale APPEARANCE_LIGHT_NAVIGATION_BARS override a confirmed white pill (FALSE).
+        Boolean cached = mLastSettledDarkByPkg.get(buildTintCacheKey(pkg, nightMode));
         Boolean wantDark = null;
-        if (lightNav && !navbarColorManagedByIme) {
-            // App explicitly declared light nav bar -> instant dark (black) pill
-            wantDark = Boolean.TRUE;
-        } else if (isNewAppEntry) {
-            // On first attribute event for this app, prefer real hardware-sampled settled color cache
-            Boolean cached = mLastSettledDarkByPkg.get(pkg);
-            if (cached != null) {
-                wantDark = cached;
-            } else if (lightStatus && !navbarColorManagedByIme) {
-                // First-ever launch of a light-themed app before sampling cache exists
+        if (cached != null) {
+            wantDark = cached;
+        } else if (!nightMode && !navbarColorManagedByIme) {
+            // Priority 2 (cold cache only, day mode): trust explicit LIGHT_NAVIGATION_BARS,
+            // never guess bottom color from LIGHT_STATUS_BARS.
+            boolean lightNav = (appearance & WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS) != 0;
+            if (lightNav) {
                 wantDark = Boolean.TRUE;
             }
         }
 
         if (wantDark == null) return;
-        // Anti-bounce: never flip TRUE -> FALSE mid-launch on transient LIGHT_NAVIGATION_BARS drops
-        if (Boolean.TRUE.equals(mPreTintAppliedDark) && !wantDark) return;
-        if (wantDark.equals(mPreTintAppliedDark)) return;
 
         Object nbt = ReflectUtil.getObject(fNbNavBarTransitions, navBar);
         if (nbt == null) return;
         Object lbtc = ReflectUtil.getObject(fNbtLightTransCtrl, nbt);
         if (lbtc == null) return;
 
+        if (fLbtcDarkIntensity != null) {
+            float curIntensity = fLbtcDarkIntensity.getFloat(lbtc);
+            if ((wantDark && curIntensity >= 0.99f) || (!wantDark && curIntensity <= 0.01f)) {
+                return;
+            }
+        }
+
         mLbtcSetIconsDark.invoke(lbtc, wantDark, Boolean.FALSE, Boolean.FALSE);
-        mPreTintAppliedDark = wantDark;
     }
 
     // ============================================================================================

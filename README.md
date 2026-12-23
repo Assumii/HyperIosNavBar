@@ -3,9 +3,9 @@
 适用于 **HyperOS 4（Android 17）** 的轻量级 LSPosed 模块（`libxposed` API 101–102，推荐作用域 `system` + `com.android.systemui`），将系统手势指示条（小白条）改造为类似 iOS 的交互、配色与沉浸体验：
 
 - **小白条跟随 App 窗口（含并行切换转移）**：上滑返回桌面、进入多任务悬停、缩放、回弹以及**刚滑出旧 App 就立刻点开新 App 的并行启动（`isParallel=true`）**过程中，小白条紧贴当前 App 卡片同步缩放与位移，不再固定钉死在屏幕底边，也不会粘留在已退出的旧 App 上。
-- **启动瞬间准确配色 + 消除“黑 → 白 → 黑”闪变（v1.7.0）**：在 `com.android.systemui` 侧结合 `LIGHT_NAVIGATION_BARS` 与按包名缓存的真实硬件采样结果，在 App 启动第 0 帧即瞬切正确黑白颜色（解决深色桌面停留后首次打开浅色 App 出现“白底白条”隐形的问题），将手势模式变色动画从 400ms 缩短至 100ms，并拦截过渡期 `MODE_OPAQUE`/`MODE_SEMI_TRANSPARENT` 触发的无动画刷白。
+- **启动瞬间准确配色 + 消除“白 → 黑 → 白”与“黑 → 白 → 黑”闪变（v1.8.0）**：在 `com.android.systemui` 侧以按“包名 + 日/夜间模式”独立缓存的真实硬件采样结果为最高优先级，单次启动仅执行一次预着色并彻底移除 `LIGHT_STATUS_BARS` 盲猜，既避免深色桌面开浅色 App 的“白底白条”，也根治白色小白条 App 启动时被 `LIGHT_NAVIGATION_BARS` 瞬间刷黑又弹白的问题；同时将手势模式变色动画从 400ms 缩短至 100ms，并拦截过渡期 `MODE_OPAQUE`/`MODE_SEMI_TRANSPARENT` 触发的无动画刷白。
 - **桌面隐藏且无闪烁**：回到桌面后隐藏小白条；上滑离开 App 中途（未完全落地前）小白条仍贴在卡片上保持可见，完全回到桌面时原子切回隐藏，移除原生 266ms 淡入残留。
-- **保留安全区不压字 + 原生硬件取色 + 按需解锁 `targetSdk >= 35` 黑边**：在 `system_server` 侧驱动 HyperOS 4 原生 `MiuiNBIController` 与 `SurfaceFlinger` 硬件实时底边取色（自动清空官方版本封顶并向缺少 `"*"` 的官方规则补入硬件取色兜底），完整保留 `65px` 安全区绝不压字；对极少数因 Android 15–17 强制 Edge-to-Edge 仍留黑边的 `targetSdk >= 35` 应用（如 NGA），可在 LSPosed 中按需单独勾选该应用以解锁原生硬件取色，其余应用（含银行/支付/游戏）保持零进程注入。
+- **官方适配优先 + 未适配保留安全区并取色安全区上方（v1.8.0）**：在 `system_server` 侧对小米官方云控规则表已适配的应用完全原样放行，App 自身已适配沉浸/E2E 的页面由原生 `isNavBarHidden()` 自动放行；仅对官方未适配的第三方应用启用原生 `MiuiNBIController` 与 `SurfaceFlinger` 硬件取色（完整保留 `65px` 安全区绝不压字，实时采样安全区正上方 `2px` 内容底色并填满安全区）。对极少数因 Android 15–17 强制 Edge-to-Edge 仍留黑边的 `targetSdk >= 35` 应用（如 NGA），仍支持在 LSPosed 中按需单独勾选，其余应用保持零进程注入。
 - **轻量、安全、支持热重载**：默认仅作用于 `system_server` 与 `com.android.systemui`，无需勾选桌面（`com.miui.home`）；声明 `autoHotReload=true`，后续更新模块无需重启手机（适合临时 Root 环境）。
 
 ## 已实测环境
@@ -16,7 +16,7 @@
 
 > 其他 HyperOS / Android 15–17 机型若存在同名 `WindowManager` / `SystemUI` 内部方法也可兼容，反射失败的 Hook 会按单点降级处理，不会引起系统崩溃。
 
-## 工作原理（v1.7.0，6 个系统框架 Hook + 5 个系统界面 Hook + 2 个按需应用侧 Hook）
+## 工作原理（v1.8.0，6 个系统框架 Hook + 5 个系统界面 Hook + 2 个按需应用侧 Hook）
 
 ### 1. 系统框架侧（`system_server`，默认必选，6 个 Hook）
 
@@ -30,8 +30,8 @@
 4. `Transition.legacyRestoreNavigationBarFromApp`  
    过渡结束时跳过原生 266ms 淡入 Leash，按是否存在可见标准应用任务 / 是否返回桌面原子设置 `alpha`（`0.0f` / `1.0f`）并直接 Reparent 还原，同时通过 `mAttachedOwner` 防止旧退出过渡（如并发切换时的旧任务）误拆新启动任务的小白条归属。
 5. `MiuiNBIController.getSystemNBIRules(String)`  
-   - 对未配置规则的第三方应用（`uid % 100000 >= 10000 && !FLAG_SYSTEM`，兼容双开分身 `u999`）下发 `enable=true`、`versionCode=""` 及通配符规则 `{"*":{"mode":-1,"sf_sampling_mode":1,"dialogMode":1,"popupMode":1,"appNavColorDisabled":1}}`。
-   - 对小米云控表中已启用的第三方应用，清空官方 `versionCode` 禁用阈值防止升级 App 后失效，并在保留每一条官方特调 Activity 规则的前提下，为缺少 `"*"` 的规则表补入 `"*"` 硬件取色兜底；官方显式 `enable=false`（如游戏/相机）予以保留。
+   - **官方已适配的应用原样放行**：小米官方云控规则表中已有配置的包名（含特调 Activity 规则、官方 `versionCode` 封顶或显式 `enable=false`）直接原样返回，不做篡改。
+   - **官方未适配的第三方应用保留安全区 + 取色安全区上方**：仅对不在官方表中的第三方应用（`uid % 100000 >= 10000 && !FLAG_SYSTEM`，兼容双开分身 `u999`）下发 `enable=true` 及通配符规则 `{"*":{"mode":-1,"sf_sampling_mode":1,"dialogMode":1,"popupMode":1,"appNavColorDisabled":1}}`（保留 `65px` 安全区，由 `SurfaceFlinger` 硬件实时采样安全区上方 `2px` 填色；App 自身已做沉浸的页面由原生 `isNavBarHidden()` 自动放行）。
 6. `MiuiNBIController.isEnableNavigationBarImmersive(String)`  
    同步返回未入表第三方应用的 NBI 启用状态，与 `getSystemNBIRules` 保持一致。
 
@@ -46,7 +46,7 @@
 4. `NavigationBar$9.onRegionDarknessChanged`  
    过渡暂停期间丢弃滞后到达的暗色壁纸采样回调；稳定停留应用内时按包名缓存真实硬件采样得到的黑白结果。
 5. `NavigationBar.onSystemBarAttributesChanged`  
-   打开非桌面 App 时，结合 `APPEARANCE_LIGHT_NAVIGATION_BARS`、按包名缓存的真实采样色及 `APPEARANCE_LIGHT_STATUS_BARS` 0ms 瞬切初始小白条颜色（带同包名防回弹保护，忽略桌面 `com.miui.home`），彻底解决深色桌面停留后首次打开浅色 App 时的“白底白条”。
+   打开非桌面 App 时，以按“包名 + 日/夜间模式”独立缓存的真实硬件采样结果作为最高优先级，单次启动加锁仅执行一次 0ms 预着色（仅在无缓存且日间模式下才参考 `APPEARANCE_LIGHT_NAVIGATION_BARS`，移除 `APPEARANCE_LIGHT_STATUS_BARS` 盲猜，并跳过已是目标色的重复调用），同时消除浅色 App“白底白条”与深色/白条 App“白 → 黑 → 白”闪变。
 
 ### 3. 按需应用侧（仅对你在 LSPosed 中手动多勾的个别 `targetSdk >= 35` 应用生效，2 个 Hook）
 
@@ -80,6 +80,14 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 产物输出在 `build\HyperIosNavBar.apk`（首次运行会自动在本地 `keystore\hyperiosnavbar.jks` 生成签名密钥，该目录已被 `.gitignore` 忽略；也可通过环境变量 `HYPER_KEYSTORE` / `HYPER_STORE_PASS` / `HYPER_KEY_PASS` / `HYPER_KEY_ALIAS` 指定自定义密钥）。
 
 ## 版本记录
+
+### v1.8.0（`versionCode 9`）
+- **根治白色小白条 App 启动“白 → 瞬间变黑 → 又瞬间变白”**：
+  - 调整 `NavigationBar.onSystemBarAttributesChanged` 预着色优先级，将按“包名 + 日/夜间模式”独立缓存的真实硬件采样结果置于最高优先级，杜绝窗口遗留的 `APPEARANCE_LIGHT_NAVIGATION_BARS` 覆写已确认的白色小白条。
+  - 彻底移除 `APPEARANCE_LIGHT_STATUS_BARS` 状态栏颜色盲猜，改为单次应用启动仅执行一次预着色决策并加双向锁，跳过当前已是目标色的重复调用。
+- **NBI 策略回归「官方适配优先 + 未适配安全区上方取色」**：
+  - `MiuiNBIController.getSystemNBIRules` 对小米官方云控规则表已配置的包名直接原样放行（不再清空官方 `versionCode` 或强行追加 `"*"`），仅对官方未适配的第三方应用启用保留 `65px` 安全区 + `SurfaceFlinger` 安全区上方 `2px` 硬件取色（App 自身已适配沉浸的页面继续由原生 `isNavBarHidden()` 自动放行）。
+- **去重同一次启动过渡的重复附着**：新增 `mAttachedTarget` 检查，避免同一 `syncId` 在短时间内重复执行 `immediateTx.apply()` 与重复下发采样暂停 IPC。
 
 ### v1.7.0（`versionCode 8`）
 - **双端协同修复三大问题（`system_server` + `com.android.systemui`）**：
