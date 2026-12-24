@@ -5,7 +5,8 @@
 - **小白条跟随 App 窗口（含并行切换转移）**：上滑返回桌面、进入多任务悬停、缩放、回弹以及**刚滑出旧 App 就立刻点开新 App 的并行启动（`isParallel=true`）**过程中，小白条紧贴当前 App 卡片同步缩放与位移，不再固定钉死在屏幕底边，也不会粘留在已退出的旧 App 上。
 - **启动瞬间准确配色 + 消除“白 → 黑 → 白”与“黑 → 白 → 黑”闪变（v1.8.0）**：在 `com.android.systemui` 侧以按“包名 + 日/夜间模式”独立缓存的真实硬件采样结果为最高优先级，单次启动仅执行一次预着色并彻底移除 `LIGHT_STATUS_BARS` 盲猜，既避免深色桌面开浅色 App 的“白底白条”，也根治白色小白条 App 启动时被 `LIGHT_NAVIGATION_BARS` 瞬间刷黑又弹白的问题；同时将手势模式变色动画从 400ms 缩短至 100ms，并拦截过渡期 `MODE_OPAQUE`/`MODE_SEMI_TRANSPARENT` 触发的无动画刷白。
 - **桌面隐藏且无闪烁**：回到桌面后隐藏小白条；上滑离开 App 中途（未完全落地前）小白条仍贴在卡片上保持可见，完全回到桌面时原子切回隐藏，移除原生 266ms 淡入残留。
-- **官方适配优先 + 未适配保留安全区并取色安全区上方（v1.8.0）**：在 `system_server` 侧对小米官方云控规则表已适配的应用完全原样放行，App 自身已适配沉浸/E2E 的页面由原生 `isNavBarHidden()` 自动放行；仅对官方未适配的第三方应用启用原生 `MiuiNBIController` 与 `SurfaceFlinger` 硬件取色（完整保留 `65px` 安全区绝不压字，实时采样安全区正上方 `2px` 内容底色并填满安全区）。对极少数因 Android 15–17 强制 Edge-to-Edge 仍留黑边的 `targetSdk >= 35` 应用（如 NGA），仍支持在 LSPosed 中按需单独勾选，其余应用保持零进程注入。
+- **精准原生透明模式（v1.9.0，纯 `system_server` 零侵入）**：针对因 Android 15–17 强制 Edge-to-Edge 导致官方 NBI 失效、页面又自带底部黑边/下巴的目标页面（默认内置 **Chrome 全页** 及 **NGA 所有二级页面并自动排除 NGA 首页 `MainActivity`**），仅在非输入法、非分屏/小窗态下将下发给目标窗口的 `TYPE_NAVIGATION_BARS` 占位压零，让网页和列表内容直接滑到透明小白条下方；键盘弹出时自动退避恢复底栏抬高，无需将 Chrome 或 NGA 勾进 LSPosed 作用域，并支持通过 `Settings.Global`（`hyper_ios_navbar_transparent_rules`）实时热更新自定义规则。
+- **官方适配优先 + 未适配保留安全区并取色安全区上方（v1.8.0）**：其余未列入精准透明名单的第三方应用继续坚持“官方规则表原样放行、未适配保留 `65px` 安全区并由 `SurfaceFlinger` 采样安全区上方 `2px` 填色、绝不压字”的策略。对个别仍希望保留安全区取色的 `targetSdk >= 35` 应用，仍保留在 LSPosed 中按需单独勾选的 App 侧 Hook。
 - **轻量、安全、支持热重载**：默认仅作用于 `system_server` 与 `com.android.systemui`，无需勾选桌面（`com.miui.home`）；声明 `autoHotReload=true`，后续更新模块无需重启手机（适合临时 Root 环境）。
 
 ## 已实测环境
@@ -16,9 +17,9 @@
 
 > 其他 HyperOS / Android 15–17 机型若存在同名 `WindowManager` / `SystemUI` 内部方法也可兼容，反射失败的 Hook 会按单点降级处理，不会引起系统崩溃。
 
-## 工作原理（v1.8.0，6 个系统框架 Hook + 5 个系统界面 Hook + 2 个按需应用侧 Hook）
+## 工作原理（v1.9.0，8 个系统框架 Hook + 5 个系统界面 Hook + 2 个按需应用侧 Hook）
 
-### 1. 系统框架侧（`system_server`，默认必选，6 个 Hook）
+### 1. 系统框架侧（`system_server`，默认必选，8 个 Hook）
 
 1. `DisplayPolicy.shouldAttachNavBarToAppDuringTransition`  
    覆盖系统内置 Overlay 关闭的 `config_attachNavBarToAppDuringTransition` 开关，使手势导航栏窗口在过渡动画期间附着到应用窗口。
@@ -34,6 +35,10 @@
    - **官方未适配的第三方应用保留安全区 + 取色安全区上方**：仅对不在官方表中的第三方应用（`uid % 100000 >= 10000 && !FLAG_SYSTEM`，兼容双开分身 `u999`）下发 `enable=true` 及通配符规则 `{"*":{"mode":-1,"sf_sampling_mode":1,"dialogMode":1,"popupMode":1,"appNavColorDisabled":1}}`（保留 `65px` 安全区，由 `SurfaceFlinger` 硬件实时采样安全区上方 `2px` 填色；App 自身已做沉浸的页面由原生 `isNavBarHidden()` 自动放行）。
 6. `MiuiNBIController.isEnableNavigationBarImmersive(String)`  
    同步返回未入表第三方应用的 NBI 启用状态，与 `getSystemNBIRules` 保持一致。
+7. `InsetsPolicy.adjustInsetsForWindow` & `InsetsPolicy.getInsetsForWindowMetrics`（v1.9.0，2 个 Hook）  
+   - 仅在默认屏幕手势模式下，对命中 `TransparentRuleSet` 规则且处于全屏（非分屏/小窗）、非输入法弹出状态（同时校验 `ImeContainer.isVisible()` 与 `InsetsState` 内 `IME` 源可见性）的目标窗口，清零其 `TYPE_NAVIGATION_BARS` 帧与 `mAttachedInsets`。
+   - 默认规则内置 `com.android.chrome` 与 `gov.pianzong.androidnga`（排除 `!gov.pianzong.androidnga/com.donews.nga.activitys.MainActivity`），确保 Chrome 去除底部下巴、NGA 所有二级页面实现真透明的同时，NGA 首页底部 Tab 栏与其他所有应用的 `65px` 安全区完全不受影响。
+   - 通过后台 `HandlerThread` 监听 `Settings.Global` 键 `hyper_ios_navbar_transparent_rules`，支持免重编、免重启实时增删规则（`+包名` 追加、`!包名/Activity` 排除、`none` 关闭）。
 
 ### 2. 系统界面侧（`com.android.systemui`，默认必选，5 个 Hook）
 
@@ -65,6 +70,24 @@
 2. 在 **LSPosed Manager** 中启用 `HyperIosNavBar`，确认作用域已勾选 **系统框架（`system`）** 和 **系统界面（`com.android.systemui`）**（均为默认推荐项）；如遇到极少数 `targetSdk >= 35` 仍留底部黑边的 App（如 NGA），可在作用域里**单独多勾选该 App**，其余应用保持不勾选即可。
 3. 首次启用后执行一次 **软重启**（例如 KernelSU `ksud soft-reboot`）使 `system_server` 与 `com.android.systemui` 加载模块；若之前已加载 `system_server`、仅新增勾选 `com.android.systemui`，只需重启 `com.android.systemui` 进程（无需重启手机，不掉临时 Root）；之后升级新版 APK 借助 `autoHotReload=true` 可在双端直接热重载生效。
 
+## 自定义精准透明规则（可选，免重编实时生效）
+
+默认已内置 Chrome 与 NGA 二级页面规则；如需临时增删其他黑边/下巴应用，直接执行 `adb shell settings` 即可实时热更新（后台 `ContentObserver` 自动生效，无需重编 APK 或重启）：
+
+```bash
+# 在默认规则基础上追加其他包名（前缀 + 表示追加，! 表示排除某包或某 Activity）
+adb shell settings put global hyper_ios_navbar_transparent_rules "+com.twitter.android,org.mozilla.firefox"
+
+# 仅排除某一个默认生效的应用（例如仅保留 NGA 二级页、关闭 Chrome）
+adb shell settings put global hyper_ios_navbar_transparent_rules "+!com.android.chrome"
+
+# 完全关闭精准零安全区透明模式
+adb shell settings put global hyper_ios_navbar_transparent_rules "none"
+
+# 恢复默认内置规则
+adb shell settings delete global hyper_ios_navbar_transparent_rules
+```
+
 ## 本地编译（Windows PowerShell）
 
 环境要求：
@@ -80,6 +103,12 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 产物输出在 `build\HyperIosNavBar.apk`（首次运行会自动在本地 `keystore\hyperiosnavbar.jks` 生成签名密钥，该目录已被 `.gitignore` 忽略；也可通过环境变量 `HYPER_KEYSTORE` / `HYPER_STORE_PASS` / `HYPER_KEY_PASS` / `HYPER_KEY_ALIAS` 指定自定义密钥）。
 
 ## 版本记录
+
+### v1.9.0（`versionCode 10`）
+- **新增「精准原生透明模式」（方案 A，纯 `system_server`，零第三方 App 注入）**：
+  - 新增 `TransparentRuleSet` 规则引擎（支持包名匹配、`pkg/Activity` 精确匹配、`!pkg` / `!pkg/Activity` 排除规则及 `Settings.Global` 热更新）。
+  - 在 `system_server` 侧新增 `InsetsPolicy.adjustInsetsForWindow` 与 `InsetsPolicy.getInsetsForWindowMetrics` 双入口 Hook（`system_server` 总计 `8/8` Hook），默认内置 **Chrome（`com.android.chrome`）** 及 **NGA 所有二级页面（`gov.pianzong.androidnga` 并排除首页 `com.donews.nga.activitys.MainActivity`）**。
+  - 自动在输入法弹出（`ImeContainer` / `IME` Inset 可见）、分屏/小窗（`inMultiWindowMode`）及三键导航模式下退避，完整保留键盘底栏抬高与手势兼容性；其余所有应用继续遵循 `v1.8.0` 的“官方适配优先 + 未适配安全区上方取色”策略。
 
 ### v1.8.0（`versionCode 9`）
 - **根治白色小白条 App 启动“白 → 瞬间变黑 → 又瞬间变白”**：

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">HyperIosNavBar</string>
-    <string name="xposed_desc">HyperOS 4 iOS-style gesture pill follow (incl. parallel launches), cache-first anti-flash pre-tint in SystemUI, hide on Home, official-first NBI with safe-area SF top-edge sampling for unadapted apps, and opt-in targetSdk&gt;=35 E2E bypass</string>
+    <string name="xposed_desc">HyperOS 4 iOS-style gesture pill follow (incl. parallel launches), cache-first anti-flash pre-tint in SystemUI, hide on Home, official-first NBI safe-area SF sampling, and targeted system_server transparent mode (Chrome &amp; NGA secondary pages) with IME backoff</string>
 </resources>

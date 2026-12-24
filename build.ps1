@@ -6,6 +6,10 @@ function Resolve-JdkHome {
     if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME "bin\javac.exe"))) {
         return $env:JAVA_HOME
     }
+    $userJavaHome = [Environment]::GetEnvironmentVariable("JAVA_HOME", "User")
+    if ($userJavaHome -and (Test-Path (Join-Path $userJavaHome "bin\javac.exe"))) {
+        return $userJavaHome
+    }
     $javacCmd = Get-Command javac.exe -ErrorAction SilentlyContinue
     if ($javacCmd) {
         return Split-Path (Split-Path $javacCmd.Source)
@@ -81,12 +85,12 @@ New-Item -ItemType Directory -Force -Path $StubClasses, $AppClasses, $ResFlat, $
 
 # 1. Compile compile-only libxposed API 102 stubs
 $stubFiles = Get-ChildItem -Path (Join-Path $Root "stubs") -Recurse -Filter *.java | ForEach-Object { $_.FullName }
-& "$JdkBin\javac.exe" --release 11 -cp $AndroidJar -d $StubClasses $stubFiles
+& "$JdkBin\javac.exe" -encoding UTF-8 --release 11 -cp $AndroidJar -d $StubClasses $stubFiles
 if ($LASTEXITCODE -ne 0) { throw "Stub javac failed" }
 
 # 2. Compile module sources against android.jar + stubs
 $srcFiles = Get-ChildItem -Path (Join-Path $Root "src") -Recurse -Filter *.java | ForEach-Object { $_.FullName }
-& "$JdkBin\javac.exe" --release 11 -cp "$AndroidJar;$StubClasses" -d $AppClasses $srcFiles
+& "$JdkBin\javac.exe" -encoding UTF-8 --release 11 -cp "$AndroidJar;$StubClasses" -d $AppClasses $srcFiles
 if ($LASTEXITCODE -ne 0) { throw "App javac failed" }
 
 # 3. Convert only app classes to classes.dex via d8 (stubs excluded)

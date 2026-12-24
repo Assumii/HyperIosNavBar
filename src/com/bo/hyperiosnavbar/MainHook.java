@@ -1,22 +1,32 @@
 package com.bo.hyperiosnavbar;
 
+import android.content.ComponentName;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.content.res.TypedArray;
+import android.database.ContentObserver;
+import android.graphics.Insets;
 import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.SurfaceControl;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
@@ -26,7 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainHook extends XposedModule {
     private static final String TAG = "HyperIosNavBar";
-    private static final String VERSION = "v1.8.0";
+    private static final String VERSION = "v1.9.0";
 
     private static final String PKG_SYSTEMUI = "com.android.systemui";
     private static final String PKG_HOME = "com.miui.home";
@@ -61,6 +71,16 @@ public final class MainHook extends XposedModule {
     private static final int PER_USER_RANGE = 100000;
     private static final int FIRST_APPLICATION_UID = 10000;
 
+    // Targeted transparent zero-inset constants (verified on HyperOS 4 / Android 17)
+    private static final String SETTING_TRANSPARENT_RULES = "hyper_ios_navbar_transparent_rules";
+    private static final int FIRST_APPLICATION_WINDOW = 1;
+    private static final int LAST_SUB_WINDOW = 1999;
+    private static final int NAV_BAR_OPACITY_FORCE_TRANSPARENT = 0;
+    private static final int INSETS_TYPE_NAVIGATION_BARS = 1 << 1;
+    private static final int INSETS_TYPE_IME = 1 << 3;
+    private static final int INSETS_FLAG_SUPPRESS_SCRIM = 1;
+    private static final int INSETS_FLAG_FORCE_CONSUMING = 4;
+
     // Tristate for NavigationBar0 WindowToken alpha managed in system_server
     private static final int NAV_ALPHA_UNKNOWN = -1;
     private static final int NAV_ALPHA_VISIBLE = 0;
@@ -74,11 +94,18 @@ public final class MainHook extends XposedModule {
     private volatile WeakReference<Object> mAttachedOwner = new WeakReference<>(null);
     private volatile WeakReference<Object> mAttachedTarget = new WeakReference<>(null);
     private volatile int mNavBarAlphaState = NAV_ALPHA_UNKNOWN;
+    private volatile TransparentRuleSet mTransparentRules = TransparentRuleSet.DEFAULT;
+    private final AtomicBoolean mTransparentObserverStarted = new AtomicBoolean(false);
+    private volatile HandlerThread mTransparentRulesThread;
+    private volatile ContentObserver mTransparentRulesObserver;
+    private volatile Context mTransparentRulesContext;
 
     // ---- system_server cached reflection handles ----
     private Field fDpNavigationBar;
     private Field fDpFocusedWindow;
     private Field fDpSystemUiControllingWindow;
+    private Field fDpNavBarOpacityMode;
+    private Field fDpContext;
     private Field fTransFlags;
     private Field fTransRecentsDisplayId;
     private Field fTransController;
@@ -91,6 +118,11 @@ public final class MainHook extends XposedModule {
     private Field fTcAtm;
     private Field fAtmRootWindowContainer;
     private Field fWsToken;
+    private Field fWsAttrs;
+    private Field fWsIsImWindow;
+    private Field fWsActivityRecord;
+    private Field fWtWindowType;
+    private Field fArActivityComponent;
     private Field fWcDisplayContent;
     private Field fWcTransitionController;
     private Field fDcWmService;
@@ -105,6 +137,7 @@ public final class MainHook extends XposedModule {
     private Method mDcGetPendingTransaction;
     private Method mDpShouldAttachNavBar;
     private Method mDpGetNavigationBar;
+    private Method mDpHasSideGestures;
     private Method mRwcGetDisplayContent;
     private Method mWmsScheduleAnimationLocked;
     private Method mWsIsActivityTypeHome;
@@ -114,6 +147,7 @@ public final class MainHook extends XposedModule {
     private Method mWtGetSurfaceControl;
     private Method mWtGetParent;
     private Method mWtGetLastLayer;
+    private Method mWtAsActivityRecord;
     private Method mWcFromBinder;
     private Method mWcInMultiWindowMode;
     private Method mWcGetSurfaceControl;
@@ -138,6 +172,26 @@ public final class MainHook extends XposedModule {
     // Cached reflection handles for HyperOS 4 native MiuiNBIController (Route 1A - system_server)
     private Field fNbiContext;
     private Method mNbiHasConfigForPackage;
+
+    // Cached reflection handles for targeted InsetsPolicy transparent mode (Route A - system_server)
+    private Field fIpDisplayContent;
+    private Field fIpPolicy;
+    private Field fSrcInsetsBoundingRects;
+    private Constructor<?> cInsetsStateCopy;
+    private Constructor<?> cInsetsSourceCopy;
+    private Method mIsSourceSize;
+    private Method mIsSourceAt;
+    private Method mIsAddSource;
+    private Method mSrcGetType;
+    private Method mSrcGetFrame;
+    private Method mSrcGetVisibleFrame;
+    private Method mSrcIsVisible;
+    private Method mSrcSetFrame;
+    private Method mSrcSetVisibleFrame;
+    private Method mSrcGetAttachedInsets;
+    private Method mSrcSetAttachedInsets;
+    private Method mSrcSetBoundingRects;
+    private Method mSrcSetFlags;
 
     // ---- com.android.systemui runtime state & reflection handles ----
     private volatile boolean mLumaSamplingAllowed = true;
@@ -232,6 +286,7 @@ public final class MainHook extends XposedModule {
 
     @Override
     public boolean onHotReloading(HotReloadingParam param) {
+        stopTransparentRulesObserver();
         param.setSavedInstanceState(mProcessClassLoader);
         info("onHotReloading: saving ClassLoader");
         return true;
@@ -264,6 +319,8 @@ public final class MainHook extends XposedModule {
         mAttachedOwner.clear();
         mAttachedTarget.clear();
         mNavBarAlphaState = NAV_ALPHA_UNKNOWN;
+        stopTransparentRulesObserver();
+        mTransparentRules = TransparentRuleSet.DEFAULT;
         mLumaSamplingAllowed = true;
         mLumaPausedUptimeMs = 0L;
         mCurrentSysUiPkg = null;
@@ -307,8 +364,9 @@ public final class MainHook extends XposedModule {
             if (hookHomeHandleVisibility(cl)) ok++;
             if (hookRestoreNavBarWithoutFade(cl)) ok++;
             ok += hookNativeNbiSfSampling(cl);
+            ok += hookTargetedTransparentInsets(cl);
         }
-        info("system_server hook installation finished: " + ok + "/6 active");
+        info("system_server hook installation finished: " + ok + "/8 active");
     }
 
     private boolean initCoreReflection(ClassLoader cl) {
@@ -323,6 +381,7 @@ public final class MainHook extends XposedModule {
             Class<?> clsWms = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowManagerService");
             Class<?> clsWindowState = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowState");
             Class<?> clsWindowToken = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowToken");
+            Class<?> clsActivityRecord = ReflectUtil.loadClass(cl, "com.android.server.wm.ActivityRecord");
             Class<?> clsWindowContainer = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowContainer");
             Class<?> clsTask = ReflectUtil.loadClass(cl, "com.android.server.wm.Task");
             Class<?> clsImeContainer = ReflectUtil.loadClass(cl, "com.android.server.wm.ImeContainer");
@@ -1036,6 +1095,354 @@ public final class MainHook extends XposedModule {
             warn("isThirdPartyPackage error for " + pkgName + ": " + t.getMessage());
             return false;
         }
+    }
+
+    // Hooks 5A & 5B (Route A): Targeted zero-navBar-inset true transparent mode at InsetsPolicy.
+    // Strips TYPE_NAVIGATION_BARS ONLY for configured packages/Activities (defaults: Chrome and
+    // NGA secondary pages excluding MainActivity) when in gesture mode, not in multi-window/freeform,
+    // and IME is not visible. Runs purely in system_server with zero third-party app injection.
+    private int hookTargetedTransparentInsets(ClassLoader cl) {
+        int installed = 0;
+        try {
+            Class<?> clsDisplayPolicy = ReflectUtil.loadClass(cl, "com.android.server.wm.DisplayPolicy");
+            Class<?> clsInsetsPolicy = ReflectUtil.loadClass(cl, "com.android.server.wm.InsetsPolicy");
+            Class<?> clsWindowState = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowState");
+            Class<?> clsWindowToken = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowToken");
+            Class<?> clsActivityRecord = ReflectUtil.loadClass(cl, "com.android.server.wm.ActivityRecord");
+            Class<?> clsInsetsState = ReflectUtil.loadClass(cl, "android.view.InsetsState");
+            Class<?> clsInsetsSource = ReflectUtil.loadClass(cl, "android.view.InsetsSource");
+
+            fDpNavBarOpacityMode = ReflectUtil.findField(clsDisplayPolicy, "mNavBarOpacityMode");
+            mDpHasSideGestures = ReflectUtil.findMethod(clsDisplayPolicy, "hasSideGestures");
+            try {
+                fDpContext = ReflectUtil.findField(clsDisplayPolicy, "mContext");
+            } catch (Throwable t) {
+                warn("DisplayPolicy.mContext unavailable: " + t.getMessage());
+            }
+            fWsAttrs = ReflectUtil.findField(clsWindowState, "mAttrs");
+            fWsIsImWindow = ReflectUtil.findField(clsWindowState, "mIsImWindow");
+            fWsActivityRecord = ReflectUtil.findField(clsWindowState, "mActivityRecord");
+            fWtWindowType = ReflectUtil.findField(clsWindowToken, "windowType");
+            mWtAsActivityRecord = ReflectUtil.findMethod(clsWindowToken, "asActivityRecord");
+            fArActivityComponent = ReflectUtil.findField(clsActivityRecord, "mActivityComponent");
+
+            fIpDisplayContent = ReflectUtil.findField(clsInsetsPolicy, "mDisplayContent");
+            fIpPolicy = ReflectUtil.findField(clsInsetsPolicy, "mPolicy");
+
+            cInsetsStateCopy = ReflectUtil.findConstructor(clsInsetsState, clsInsetsState);
+            cInsetsSourceCopy = ReflectUtil.findConstructor(clsInsetsSource, clsInsetsSource);
+
+            mIsSourceSize = ReflectUtil.findMethod(clsInsetsState, "sourceSize");
+            mIsSourceAt = ReflectUtil.findMethod(clsInsetsState, "sourceAt", int.class);
+            mIsAddSource = ReflectUtil.findMethod(clsInsetsState, "addSource", clsInsetsSource);
+
+            mSrcGetType = ReflectUtil.findMethod(clsInsetsSource, "getType");
+            mSrcGetFrame = ReflectUtil.findMethod(clsInsetsSource, "getFrame");
+            mSrcGetVisibleFrame = ReflectUtil.findMethod(clsInsetsSource, "getVisibleFrame");
+            mSrcIsVisible = ReflectUtil.findMethod(clsInsetsSource, "isVisible");
+            mSrcSetFrame = ReflectUtil.findMethod(clsInsetsSource, "setFrame",
+                    int.class, int.class, int.class, int.class);
+            mSrcSetVisibleFrame = ReflectUtil.findMethod(clsInsetsSource, "setVisibleFrame", Rect.class);
+
+            try {
+                mSrcGetAttachedInsets = ReflectUtil.findMethod(clsInsetsSource, "getAttachedInsets");
+                mSrcSetAttachedInsets = ReflectUtil.findMethod(clsInsetsSource, "setAttachedInsets", Insets.class);
+            } catch (NoSuchMethodException ignored) {
+                mSrcGetAttachedInsets = null;
+                mSrcSetAttachedInsets = null;
+            }
+            try {
+                mSrcSetBoundingRects = ReflectUtil.findMethod(clsInsetsSource, "setBoundingRects", Rect[].class);
+            } catch (NoSuchMethodException ignored) {
+                mSrcSetBoundingRects = null;
+            }
+            try {
+                fSrcInsetsBoundingRects = ReflectUtil.findField(clsInsetsSource, "mInsetsBoundingRects");
+            } catch (NoSuchFieldException ignored) {
+                fSrcInsetsBoundingRects = null;
+            }
+            try {
+                mSrcSetFlags = ReflectUtil.findMethod(clsInsetsSource, "setFlags", int.class, int.class);
+            } catch (NoSuchMethodException ignored) {
+                mSrcSetFlags = null;
+            }
+
+            Method mAdjustForWindow = ReflectUtil.findMethod(
+                    clsInsetsPolicy, "adjustInsetsForWindow", clsWindowState, clsInsetsState, boolean.class);
+            hook(mAdjustForWindow)
+                    .setId("targeted_transparent_insets_window")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        if (result == null) return null;
+                        try {
+                            Object policy = chain.getThisObject();
+                            Object targetWin = chain.getArg(0);
+                            if (shouldStripNavBarInsetsForWindow(policy, targetWin, result)) {
+                                return stripNavBarInsets(result, true);
+                            }
+                        } catch (Throwable t) {
+                            warn("targeted_transparent_insets_window error: " + t.getMessage());
+                        }
+                        return result;
+                    });
+            info("hook installed: InsetsPolicy.adjustInsetsForWindow (targeted transparent mode: "
+                    + mTransparentRules.describe() + ")");
+            installed++;
+
+            Method mGetForMetrics = ReflectUtil.findMethod(
+                    clsInsetsPolicy, "getInsetsForWindowMetrics", clsWindowToken, clsInsetsState);
+            hook(mGetForMetrics)
+                    .setId("targeted_transparent_insets_metrics")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object res = chain.proceed();
+                        try {
+                            Object policy = chain.getThisObject();
+                            Object token = chain.getArg(0);
+                            Object outState = chain.getArg(1);
+                            if (outState != null && shouldStripNavBarInsetsForToken(policy, token, outState)) {
+                                stripNavBarInsets(outState, false);
+                            }
+                        } catch (Throwable t) {
+                            warn("targeted_transparent_insets_metrics error: " + t.getMessage());
+                        }
+                        return res;
+                    });
+            info("hook installed: InsetsPolicy.getInsetsForWindowMetrics (targeted transparent mode)");
+            installed++;
+        } catch (Throwable t) {
+            error("hookTargetedTransparentInsets failed", t);
+        }
+        return installed;
+    }
+
+    private void ensureTransparentRulesObserverStarted(Object dp) {
+        if (dp == null || fDpContext == null) return;
+        if (!mTransparentObserverStarted.compareAndSet(false, true)) return;
+        try {
+            Object ctxObj = ReflectUtil.getObject(fDpContext, dp);
+            if (!(ctxObj instanceof Context)) {
+                mTransparentObserverStarted.set(false);
+                return;
+            }
+            Context ctx = (Context) ctxObj;
+            HandlerThread ht = new HandlerThread("HyperIosNavBar-Rules");
+            ht.setDaemon(true);
+            ht.start();
+            Handler handler = new Handler(ht.getLooper());
+            mTransparentRulesThread = ht;
+            mTransparentRulesContext = ctx;
+
+            handler.post(() -> {
+                if (mTransparentRulesThread != ht) return;
+                reloadTransparentRulesFromSettings(ctx);
+                if (mTransparentRulesThread != ht) return;
+                try {
+                    ContentResolver cr = ctx.getContentResolver();
+                    if (cr != null) {
+                        Uri uri = Settings.Global.getUriFor(SETTING_TRANSPARENT_RULES);
+                        ContentObserver observer = new ContentObserver(handler) {
+                            @Override
+                            public void onChange(boolean selfChange) {
+                                reloadTransparentRulesFromSettings(ctx);
+                            }
+                        };
+                        cr.registerContentObserver(uri, false, observer);
+                        if (mTransparentRulesThread != ht) {
+                            cr.unregisterContentObserver(observer);
+                            return;
+                        }
+                        mTransparentRulesObserver = observer;
+                    }
+                } catch (Throwable t) {
+                    warn("register transparent rules observer failed: " + t.getMessage());
+                }
+            });
+        } catch (Throwable t) {
+            mTransparentObserverStarted.set(false);
+            warn("start transparent rules thread failed: " + t.getMessage());
+        }
+    }
+
+    private void reloadTransparentRulesFromSettings(Context ctx) {
+        if (ctx == null) return;
+        try {
+            ContentResolver cr = ctx.getContentResolver();
+            String raw = cr != null ? Settings.Global.getString(cr, SETTING_TRANSPARENT_RULES) : null;
+            TransparentRuleSet next = TransparentRuleSet.fromSettingValue(raw);
+            mTransparentRules = next;
+            info("transparent rules active: " + next.describe()
+                    + (raw != null && !raw.trim().isEmpty() ? " (override)" : " (default)"));
+        } catch (Throwable t) {
+            warn("reload transparent rules failed: " + t.getMessage());
+        }
+    }
+
+    private void stopTransparentRulesObserver() {
+        ContentObserver obs = mTransparentRulesObserver;
+        Context ctx = mTransparentRulesContext;
+        HandlerThread ht = mTransparentRulesThread;
+        mTransparentRulesObserver = null;
+        mTransparentRulesContext = null;
+        mTransparentRulesThread = null;
+        mTransparentObserverStarted.set(false);
+        if (obs != null && ctx != null) {
+            try {
+                ContentResolver cr = ctx.getContentResolver();
+                if (cr != null) cr.unregisterContentObserver(obs);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (ht != null) {
+            try {
+                ht.quitSafely();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private boolean isGestureNavOnDefaultDisplay(Object insetsPolicy) throws Throwable {
+        if (insetsPolicy == null) return false;
+        Object dc = ReflectUtil.getObject(fIpDisplayContent, insetsPolicy);
+        if (dc == null || !ReflectUtil.getBoolean(fDcIsDefaultDisplay, dc)) return false;
+        Object dp = ReflectUtil.getObject(fIpPolicy, insetsPolicy);
+        if (dp == null) return false;
+        ensureTransparentRulesObserverStarted(dp);
+        if (mDpHasSideGestures != null && Boolean.TRUE.equals(mDpHasSideGestures.invoke(dp))) {
+            return true;
+        }
+        return fDpNavBarOpacityMode != null
+                && ReflectUtil.getInt(fDpNavBarOpacityMode, dp) == NAV_BAR_OPACITY_FORCE_TRANSPARENT;
+    }
+
+    private boolean isImeVisibleForState(Object dc, Object state) throws Throwable {
+        if (dc != null && mDcGetImeContainer != null && mImeIsVisible != null) {
+            Object imeContainer = mDcGetImeContainer.invoke(dc);
+            if (imeContainer != null && Boolean.TRUE.equals(mImeIsVisible.invoke(imeContainer))) {
+                return true;
+            }
+        }
+        if (state != null && mSrcIsVisible != null) {
+            int size = (Integer) mIsSourceSize.invoke(state);
+            for (int i = size - 1; i >= 0; i--) {
+                Object src = mIsSourceAt.invoke(state, i);
+                if (src == null) continue;
+                int type = (Integer) mSrcGetType.invoke(src);
+                if (type != INSETS_TYPE_IME) continue;
+                if (Boolean.TRUE.equals(mSrcIsVisible.invoke(src))) {
+                    Rect frame = (Rect) mSrcGetFrame.invoke(src);
+                    if (frame != null && !frame.isEmpty()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean shouldStripNavBarInsetsForWindow(Object insetsPolicy, Object targetWin, Object state)
+            throws Throwable {
+        if (targetWin == null) return false;
+        TransparentRuleSet rules = mTransparentRules;
+        if (rules == null || (rules.isEmpty() && mTransparentObserverStarted.get())) return false;
+        if (!isGestureNavOnDefaultDisplay(insetsPolicy)) return false;
+        rules = mTransparentRules;
+        if (rules == null || rules.isEmpty()) return false;
+        if (ReflectUtil.getBoolean(fWsIsImWindow, targetWin)) return false;
+        WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) ReflectUtil.getObject(fWsAttrs, targetWin);
+        if (attrs == null) return false;
+        int type = attrs.type;
+        if (type < FIRST_APPLICATION_WINDOW || type > LAST_SUB_WINDOW) return false;
+        if (Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(targetWin))) return false;
+        if (Boolean.TRUE.equals(mWcInMultiWindowMode.invoke(targetWin))) return false;
+
+        Object dc = ReflectUtil.getObject(fIpDisplayContent, insetsPolicy);
+        if (isImeVisibleForState(dc, state)) return false;
+
+        String pkg = null;
+        String cls = null;
+        Object ar = ReflectUtil.getObject(fWsActivityRecord, targetWin);
+        if (ar != null) {
+            ComponentName cn = (ComponentName) ReflectUtil.getObject(fArActivityComponent, ar);
+            if (cn != null) {
+                pkg = cn.getPackageName();
+                cls = cn.getClassName();
+            }
+        }
+        if (pkg == null || pkg.isEmpty()) {
+            pkg = attrs.packageName;
+            cls = TransparentRuleSet.extractClassNameFromTitle(pkg, attrs.getTitle());
+        }
+        return rules.matches(pkg, cls);
+    }
+
+    private boolean shouldStripNavBarInsetsForToken(Object insetsPolicy, Object token, Object state)
+            throws Throwable {
+        if (token == null) return false;
+        TransparentRuleSet rules = mTransparentRules;
+        if (rules == null || (rules.isEmpty() && mTransparentObserverStarted.get())) return false;
+        if (!isGestureNavOnDefaultDisplay(insetsPolicy)) return false;
+        rules = mTransparentRules;
+        if (rules == null || rules.isEmpty()) return false;
+        int windowType = ReflectUtil.getInt(fWtWindowType, token);
+        if (windowType < FIRST_APPLICATION_WINDOW || windowType > LAST_SUB_WINDOW) return false;
+        if (Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(token))) return false;
+        if (Boolean.TRUE.equals(mWcInMultiWindowMode.invoke(token))) return false;
+
+        Object dc = ReflectUtil.getObject(fIpDisplayContent, insetsPolicy);
+        if (isImeVisibleForState(dc, state)) return false;
+
+        Object ar = mWtAsActivityRecord != null ? mWtAsActivityRecord.invoke(token) : null;
+        if (ar == null) return false;
+        ComponentName cn = (ComponentName) ReflectUtil.getObject(fArActivityComponent, ar);
+        if (cn == null) return false;
+        return rules.matches(cn.getPackageName(), cn.getClassName());
+    }
+
+    private Object stripNavBarInsets(Object state, boolean cloneStateBeforeMutate) throws Throwable {
+        int size = (Integer) mIsSourceSize.invoke(state);
+        if (size <= 0) return state;
+
+        Object out = state;
+        boolean stateCloned = !cloneStateBeforeMutate;
+        for (int i = size - 1; i >= 0; i--) {
+            Object src = mIsSourceAt.invoke(out, i);
+            if (src == null) continue;
+            int type = (Integer) mSrcGetType.invoke(src);
+            if (type != INSETS_TYPE_NAVIGATION_BARS) continue;
+
+            Rect frame = (Rect) mSrcGetFrame.invoke(src);
+            Rect visFrame = (Rect) mSrcGetVisibleFrame.invoke(src);
+            Object attached = mSrcGetAttachedInsets != null ? mSrcGetAttachedInsets.invoke(src) : null;
+            boolean alreadyZero = (frame == null || frame.isEmpty())
+                    && (visFrame == null || visFrame.isEmpty())
+                    && (attached == null || Insets.NONE.equals(attached));
+            if (alreadyZero) continue;
+
+            if (!stateCloned) {
+                out = cInsetsStateCopy.newInstance(out);
+                stateCloned = true;
+            }
+            Object copy = cInsetsSourceCopy.newInstance(src);
+            mSrcSetFrame.invoke(copy, 0, 0, 0, 0);
+            mSrcSetVisibleFrame.invoke(copy, (Object) null);
+            if (mSrcSetAttachedInsets != null) {
+                mSrcSetAttachedInsets.invoke(copy, (Object) null);
+            }
+            if (mSrcSetBoundingRects != null) {
+                mSrcSetBoundingRects.invoke(copy, (Object) null);
+            }
+            if (fSrcInsetsBoundingRects != null) {
+                fSrcInsetsBoundingRects.set(copy, null);
+            }
+            if (mSrcSetFlags != null) {
+                mSrcSetFlags.invoke(copy, INSETS_FLAG_SUPPRESS_SCRIM,
+                        INSETS_FLAG_SUPPRESS_SCRIM | INSETS_FLAG_FORCE_CONSUMING);
+            }
+            mIsAddSource.invoke(out, copy);
+        }
+        return out;
     }
 
     // ============================================================================================
