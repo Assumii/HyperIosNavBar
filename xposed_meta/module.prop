@@ -1,9 +1,9 @@
 id=com.bo.hyperiosnavbar
 name=HyperIosNavBar
-version=1.9.0
-versionCode=10
+version=1.12.0
+versionCode=13
 author=Bo
-description=HyperOS 4 iOS-style gesture pill follow (incl. parallel launches), cache-first anti-flash pre-tint in SystemUI, hide on Home, official-first NBI safe-area SF sampling, and targeted system_server transparent mode (Chrome & NGA secondary pages) with IME backoff
+description=HyperOS 4 iOS-style gesture pill follow, Plan B+C 32px compact safe-area + native ViewTree dynamic E2E/SF color extension (zero text overlap), landscape & whitelist 0px transparent, low-gap iOS pill (134dp/4dp/4dp), no-black-bg, anti-flash pre-tint, and hide on Home
 minApiVersion=101
 targetApiVersion=102
 staticScope=false

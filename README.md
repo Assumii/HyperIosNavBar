@@ -5,8 +5,11 @@
 - **小白条跟随 App 窗口（含并行切换转移）**：上滑返回桌面、进入多任务悬停、缩放、回弹以及**刚滑出旧 App 就立刻点开新 App 的并行启动（`isParallel=true`）**过程中，小白条紧贴当前 App 卡片同步缩放与位移，不再固定钉死在屏幕底边，也不会粘留在已退出的旧 App 上。
 - **启动瞬间准确配色 + 消除“白 → 黑 → 白”与“黑 → 白 → 黑”闪变（v1.8.0）**：在 `com.android.systemui` 侧以按“包名 + 日/夜间模式”独立缓存的真实硬件采样结果为最高优先级，单次启动仅执行一次预着色并彻底移除 `LIGHT_STATUS_BARS` 盲猜，既避免深色桌面开浅色 App 的“白底白条”，也根治白色小白条 App 启动时被 `LIGHT_NAVIGATION_BARS` 瞬间刷黑又弹白的问题；同时将手势模式变色动画从 400ms 缩短至 100ms，并拦截过渡期 `MODE_OPAQUE`/`MODE_SEMI_TRANSPARENT` 触发的无动画刷白。
 - **桌面隐藏且无闪烁**：回到桌面后隐藏小白条；上滑离开 App 中途（未完全落地前）小白条仍贴在卡片上保持可见，完全回到桌面时原子切回隐藏，移除原生 266ms 淡入残留。
-- **精准原生透明模式（v1.9.0，纯 `system_server` 零侵入）**：针对因 Android 15–17 强制 Edge-to-Edge 导致官方 NBI 失效、页面又自带底部黑边/下巴的目标页面（默认内置 **Chrome 全页** 及 **NGA 所有二级页面并自动排除 NGA 首页 `MainActivity`**），仅在非输入法、非分屏/小窗态下将下发给目标窗口的 `TYPE_NAVIGATION_BARS` 占位压零，让网页和列表内容直接滑到透明小白条下方；键盘弹出时自动退避恢复底栏抬高，无需将 Chrome 或 NGA 勾进 LSPosed 作用域，并支持通过 `Settings.Global`（`hyper_ios_navbar_transparent_rules`）实时热更新自定义规则。
-- **官方适配优先 + 未适配保留安全区并取色安全区上方（v1.8.0）**：其余未列入精准透明名单的第三方应用继续坚持“官方规则表原样放行、未适配保留 `65px` 安全区并由 `SurfaceFlinger` 采样安全区上方 `2px` 填色、绝不压字”的策略。对个别仍希望保留安全区取色的 `targetSdk >= 35` 应用，仍保留在 LSPosed 中按需单独勾选的 App 侧 Hook。
+- **方案 B + C 融合：零压字 `32px` 微缩同色安全区 + 原生 View 树动态真透明 + iOS 低底距悬浮小白条（v1.12.0，零第三方 App 注入）**：
+  - **方案 B：竖屏 `32px` 微缩安全区（比原生 `65px` 薄一半，0% 压字）+ 横屏/白名单 `0px` 真透明**：在 `system_server` 的 `InsetsPolicy` 层将竖屏默认 `TYPE_NAVIGATION_BARS` 从原生臃肿的 `65px`（`20dp`）缩窄至 **`32px`（`9.8dp`）** 并完整保留原生 `FORCE_CONSUMING` 标志：未适配应用底栏安全区高度砍半且物理隔离绝不压字，本来已适配 Edge-to-Edge 的应用继续保持真透明到底且底部留白更紧凑；横屏全局与内置白名单（Chrome 全页、NGA 所有二级页）直接剥离至 `0px` 真透明（NGA 首页 `MainActivity` 自动保持 `32px` 微缩安全区防压字）；输入法弹出、分屏/小窗或三键导航时自动退避。
+  - **方案 C：唤醒小米原生 View 树动态分流（`sf_sampling_mode: -1`）**：对官方未收录或 `enable=false` 的第三方应用下发 `sf_sampling_mode=-1`，由框架自动分析当前页面底部视图：存在底部 Tab 菜单栏（`bottomTabMenuView`）时保留 `32px` 微缩安全区并同色填充；底部无 Tab 栏且为大面积 WebView/网页（`largeWebViewAtBottom`）时自动触发 `setNavigationBarForceImmersive()` 单页面动态吃掉安全区变 **`0px` 真透明**；其余页面自动回退 `SurfaceFlinger` 实时采样 `32px` 上方 `2px` 填色。
+  - **iOS 比例 + `4dp` 低底距小白条（SystemUI 实时热调）**：接管 `NavigationHandle` 与 `QuickswitchOrientedNavHandle`，默认竖屏长 `134dp`、横屏长 `178dp`、粗细 `4.0dp`、底距 `4.0dp`（小白条顶边仅 `8dp`/`26px`，刚好嵌在 `32px` 微缩安全区内并留出 `6px` 顶边缓冲），支持 `Settings.Global`（`hyper_ios_navbar_handle_style`）免重启实时微调或 `stock` 无损还原。
+  - **SystemUI 横竖屏去背景黑底 / 半透明遮罩（v1.10.0）**：手势模式下对 `NavigationBarView` 的 `BarTransitions$BarBackgroundDrawable.draw(Canvas)` 执行 `clipRect(0,0,0,0)` 无副作用裁剪，彻底消除小窗悬浮、全屏上滑临时呼出小白条及横屏旋转下 SystemUI 自绘的黑底与半透明遮罩。
 - **轻量、安全、支持热重载**：默认仅作用于 `system_server` 与 `com.android.systemui`，无需勾选桌面（`com.miui.home`）；声明 `autoHotReload=true`，后续更新模块无需重启手机（适合临时 Root 环境）。
 
 ## 已实测环境
@@ -17,7 +20,7 @@
 
 > 其他 HyperOS / Android 15–17 机型若存在同名 `WindowManager` / `SystemUI` 内部方法也可兼容，反射失败的 Hook 会按单点降级处理，不会引起系统崩溃。
 
-## 工作原理（v1.9.0，8 个系统框架 Hook + 5 个系统界面 Hook + 2 个按需应用侧 Hook）
+## 工作原理（v1.12.0，8 个系统框架 Hook + 8 个系统界面 Hook + 2 个按需应用侧 Hook）
 
 ### 1. 系统框架侧（`system_server`，默认必选，8 个 Hook）
 
@@ -31,16 +34,18 @@
 4. `Transition.legacyRestoreNavigationBarFromApp`  
    过渡结束时跳过原生 266ms 淡入 Leash，按是否存在可见标准应用任务 / 是否返回桌面原子设置 `alpha`（`0.0f` / `1.0f`）并直接 Reparent 还原，同时通过 `mAttachedOwner` 防止旧退出过渡（如并发切换时的旧任务）误拆新启动任务的小白条归属。
 5. `MiuiNBIController.getSystemNBIRules(String)`  
-   - **官方已适配的应用原样放行**：小米官方云控规则表中已有配置的包名（含特调 Activity 规则、官方 `versionCode` 封顶或显式 `enable=false`）直接原样返回，不做篡改。
-   - **官方未适配的第三方应用保留安全区 + 取色安全区上方**：仅对不在官方表中的第三方应用（`uid % 100000 >= 10000 && !FLAG_SYSTEM`，兼容双开分身 `u999`）下发 `enable=true` 及通配符规则 `{"*":{"mode":-1,"sf_sampling_mode":1,"dialogMode":1,"popupMode":1,"appNavColorDisabled":1}}`（保留 `65px` 安全区，由 `SurfaceFlinger` 硬件实时采样安全区上方 `2px` 填色；App 自身已做沉浸的页面由原生 `isNavBarHidden()` 自动放行）。
+   - **官方 `enable=true` 已适配应用原样放行**：直接读取 `MiuiNBIController.mNBIRules` 中对应 `MiuiNBIRule.mEnableNavigationBarImmersive`，官方显式启用的包名（含特调 Activity 规则与官方 `disableVersionCode`）原样返回，不做篡改。
+   - **官方未收录或 `enable=false` 的第三方应用启用 View 树动态分流 + SF 取色（方案 C）**：对不在官方表中或被官方云控表设为 `enable=false` 的第三方应用（`uid % 100000 >= 10000 && !FLAG_SYSTEM`，兼容双开分身 `u999`）统一兜底下发 `enable=true` 及通配符规则 `{"*":{"mode":-1,"sf_sampling_mode":-1,"dialogMode":1,"popupMode":1,"appNavColorDisabled":1}}`：有 `bottomTabMenuView` 时提取底栏背景色同色填充微缩安全区（零压字）；底部无 Tab 栏且为 `largeWebViewAtBottom` 时自动调用 `setNavigationBarForceImmersive()` 动态变 `0px` 真透明；其余页面自动回退 `SurfaceFlinger` 实时采样微缩安全区上方 `2px` 填色。
 6. `MiuiNBIController.isEnableNavigationBarImmersive(String)`  
-   同步返回未入表第三方应用的 NBI 启用状态，与 `getSystemNBIRules` 保持一致。
-7. `InsetsPolicy.adjustInsetsForWindow` & `InsetsPolicy.getInsetsForWindowMetrics`（v1.9.0，2 个 Hook）  
-   - 仅在默认屏幕手势模式下，对命中 `TransparentRuleSet` 规则且处于全屏（非分屏/小窗）、非输入法弹出状态（同时校验 `ImeContainer.isVisible()` 与 `InsetsState` 内 `IME` 源可见性）的目标窗口，清零其 `TYPE_NAVIGATION_BARS` 帧与 `mAttachedInsets`。
-   - 默认规则内置 `com.android.chrome` 与 `gov.pianzong.androidnga`（排除 `!gov.pianzong.androidnga/com.donews.nga.activitys.MainActivity`），确保 Chrome 去除底部下巴、NGA 所有二级页面实现真透明的同时，NGA 首页底部 Tab 栏与其他所有应用的 `65px` 安全区完全不受影响。
-   - 通过后台 `HandlerThread` 监听 `Settings.Global` 键 `hyper_ios_navbar_transparent_rules`，支持免重编、免重启实时增删规则（`+包名` 追加、`!包名/Activity` 排除、`none` 关闭）。
+   同步返回官方未收录及官方 `enable=false` 第三方应用的 NBI 启用状态，与 `getSystemNBIRules` 保持一致且互不重入污染。
+7. `InsetsPolicy.adjustInsetsForWindow` & `InsetsPolicy.getInsetsForWindowMetrics`（v1.9.0–v1.12.0，2 个 Hook）  
+   - 仅在默认屏幕手势模式下，对处于全屏（非分屏/小窗）、非输入法弹出状态（同时校验 `ImeContainer.isVisible()` 与 `InsetsState` 内 `IME` 源可见性）的目标应用窗口：
+     - **竖屏默认 `32px` 微缩安全区（方案 B，`port=32px`）**：将 `TYPE_NAVIGATION_BARS` 贴底收缩为 `32px`（保留系统原生 `INSETS_FLAG_FORCE_CONSUMING` 标志），未适配应用自动留出极窄的 `32px` 同色安全区容纳 `26px` 高的低底距小白条，100% 防压字；已适配 Edge-to-Edge 应用依然真透明到底并获得紧凑的 `32px` 底部留白。
+     - **横屏全局与精准白名单 `0px`/`1px` 真透明（`land=0px` + Chrome 全页 + NGA 二级页）**：对横屏窗口及命中 `0px`/`1px` 白名单的窗口剥离底栏占位并置上 `SUPPRESS_SCRIM`、清除 `FORCE_CONSUMING`；NGA 首页 `MainActivity` 通过 `compact:` 规则自动跟随竖屏 `32px` 微缩安全区。
+     - **排除与回退**：命中 `!pkg` 或 `!pkg/Activity` 的窗口返回 `-1`，原封不动保留系统原生 `65px` 安全区。
+   - 通过后台 `HandlerThread` 监听 `Settings.Global` 键 `hyper_ios_navbar_transparent_rules`，支持免重编、免重启实时热更新。
 
-### 2. 系统界面侧（`com.android.systemui`，默认必选，5 个 Hook）
+### 2. 系统界面侧（`com.android.systemui`，默认必选，8 个 Hook）
 
 1. `NavigationBarTransitions.getTintAnimationDuration`  
    将旗舰机手势模式下的小白条黑白变色动画时长从 `400ms` 缩短为 `100ms`，保留三键导航原时长。
@@ -52,6 +57,11 @@
    过渡暂停期间丢弃滞后到达的暗色壁纸采样回调；稳定停留应用内时按包名缓存真实硬件采样得到的黑白结果。
 5. `NavigationBar.onSystemBarAttributesChanged`  
    打开非桌面 App 时，以按“包名 + 日/夜间模式”独立缓存的真实硬件采样结果作为最高优先级，单次启动加锁仅执行一次 0ms 预着色（仅在无缓存且日间模式下才参考 `APPEARANCE_LIGHT_NAVIGATION_BARS`，移除 `APPEARANCE_LIGHT_STATUS_BARS` 盲猜，并跳过已是目标色的重复调用），同时消除浅色 App“白底白条”与深色/白条 App“白 → 黑 → 白”闪变。
+6. `BarTransitions$BarBackgroundDrawable.draw(Canvas)`（v1.10.0，独立反射隔离）  
+   当 `Drawable.getCallback()` 为 `NavigationBarView` 根背景、处于手势导航模式（`mNavBarMode == 2`）且未强制显示三键按钮（`!EdgeBackGestureHandler.mIsButtonForcedVisible`）时，在横屏与竖屏下统一执行 `canvas.clipRect(0, 0, 0, 0)` 后放行 `proceed()`：既隐藏 SystemUI 在 `MODE_OPAQUE` / `MODE_SEMI_TRANSPARENT` 下绘制的黑底与半透明黑遮罩，又让 `BarBackgroundDrawable` 正常推进内部动画状态，且不影响状态栏或导航栏子 View；同时联动 `NavigationBarTransitions.onTransition` 在稳态 `MODE_OPAQUE` / `MODE_SEMI_TRANSPARENT`（如小窗悬浮或临时上滑呼出小白条）下保持 `RegionSamplingHelper` 持续采样。
+7. `NavigationHandle.updateHandleWidth` & `QuickswitchOrientedNavHandle.setDeltaRotation`（v1.11.0，2 个 Hook，独立反射隔离）  
+   - 接管手势指示条长度（`mHandleWidth` / `mWidth`）、圆角半径与半高（`mRadius = height / 2`）及底边间距（`mBottom`），并在首次触达 `NavigationBarView` 时即时扫描刷新存量 Handle 实例（热重载即刻生效，零 `onDraw` 逐帧开销）。
+   - 默认参数 `width=134dp, landWidth=178dp, height=4.0dp, bottom=4.0dp`（顶边高度仅 `8dp`，避开未适配 App 底部 Tab 文字），按需自动扩容固定像素 `LayoutParams.width` 防止 Folme 按压放大（`1.08x`）裁切，并支持通过 `Settings.Global` 键 `hyper_ios_navbar_handle_style` 实时调参或 `stock` 无损还原（含热重载前同步还原原值防跨代污染）。
 
 ### 3. 按需应用侧（仅对你在 LSPosed 中手动多勾的个别 `targetSdk >= 35` 应用生效，2 个 Hook）
 
@@ -70,22 +80,53 @@
 2. 在 **LSPosed Manager** 中启用 `HyperIosNavBar`，确认作用域已勾选 **系统框架（`system`）** 和 **系统界面（`com.android.systemui`）**（均为默认推荐项）；如遇到极少数 `targetSdk >= 35` 仍留底部黑边的 App（如 NGA），可在作用域里**单独多勾选该 App**，其余应用保持不勾选即可。
 3. 首次启用后执行一次 **软重启**（例如 KernelSU `ksud soft-reboot`）使 `system_server` 与 `com.android.systemui` 加载模块；若之前已加载 `system_server`、仅新增勾选 `com.android.systemui`，只需重启 `com.android.systemui` 进程（无需重启手机，不掉临时 Root）；之后升级新版 APK 借助 `autoHotReload=true` 可在双端直接热重载生效。
 
-## 自定义精准透明规则（可选，免重编实时生效）
+## 自定义透明规则与小白条几何样式（可选，免重编实时生效）
 
-默认已内置 Chrome 与 NGA 二级页面规则；如需临时增删其他黑边/下巴应用，直接执行 `adb shell settings` 即可实时热更新（后台 `ContentObserver` 自动生效，无需重编 APK 或重启）：
+后台 `ContentObserver` 实时监听以下两个 `Settings.Global` 键，直接执行 `adb shell settings` 即可立即生效（无需重编 APK 或重启）：
+
+### 1. 底部微缩安全区与透明规则（`hyper_ios_navbar_transparent_rules`）
+
+默认内置方案 B + C 融合规则（竖屏全局 `32px` 微缩安全区、横屏全局 `0px` 真透明、Chrome 全页与 NGA 二级页竖屏 `0px` 真透明、NGA 首页 `MainActivity` 跟随竖屏 `32px` 微缩安全区）：
 
 ```bash
-# 在默认规则基础上追加其他包名（前缀 + 表示追加，! 表示排除某包或某 Activity）
+# 实时微调竖屏微缩安全区像素高度（默认 32px；26px 为 4dp 底距小白条顶边，建议范围 28px~40px）
+adb shell settings put global hyper_ios_navbar_transparent_rules "+30px"
+
+# 将其他无贴底压字但自带黑下巴的应用追加进竖屏 0px 真透明白名单（或 1px:包名 启用 1px 兼容透明）
 adb shell settings put global hyper_ios_navbar_transparent_rules "+com.twitter.android,org.mozilla.firefox"
 
-# 仅排除某一个默认生效的应用（例如仅保留 NGA 二级页、关闭 Chrome）
-adb shell settings put global hyper_ios_navbar_transparent_rules "+!com.android.chrome"
+# 让指定应用完全不受微缩影响，恢复小米系统原生 65px 安全区高度
+adb shell settings put global hyper_ios_navbar_transparent_rules "+!com.example.stock65app"
 
-# 完全关闭精准零安全区透明模式
+# 仅关闭竖屏全局 32px 微缩（切回 v1.10.0“竖屏原生 65px + Chrome/NGA 二级页 0px + 横屏全局 0px”）
+adb shell settings put global hyper_ios_navbar_transparent_rules "whitelist"
+
+# 激进开启横竖屏全部应用 0px 零安全区（v1.11.0 方案 A）
+adb shell settings put global hyper_ios_navbar_transparent_rules "all,0px"
+
+# 完全关闭所有 Insets 修改
 adb shell settings put global hyper_ios_navbar_transparent_rules "none"
 
-# 恢复默认内置规则
+# 恢复默认方案 B + C 融合规则（port=32px,land=0px + Chrome/NGA 二级页 0px）
 adb shell settings delete global hyper_ios_navbar_transparent_rules
+```
+
+### 2. 小白条长度 / 粗细 / 底距实时调节（`hyper_ios_navbar_handle_style`）
+
+默认内置 `width=134,landWidth=178,height=4.0,bottom=4.0`（单位 `dp`；`width=0` 可保留小米原生屏幕比例 `0.32`/`0.21`）：
+
+```bash
+# 微调底距与长度（未指定的项自动继承 iOS 默认值，支持简写 w / lw / h / b）
+adb shell settings put global hyper_ios_navbar_handle_style "w=138,lw=180,h=4.0,b=3.5"
+
+# 保留小米原生横竖屏宽度比例，仅下沉底距至 4dp
+adb shell settings put global hyper_ios_navbar_handle_style "w=0,lw=0,h=4.0,b=4.0"
+
+# 一键无损恢复小米系统原生小白条尺寸与底距
+adb shell settings put global hyper_ios_navbar_handle_style "stock"
+
+# 恢复模块默认 iOS 比例 + 4dp 低底距
+adb shell settings delete global hyper_ios_navbar_handle_style
 ```
 
 ## 本地编译（Windows PowerShell）
@@ -103,6 +144,22 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 产物输出在 `build\HyperIosNavBar.apk`（首次运行会自动在本地 `keystore\hyperiosnavbar.jks` 生成签名密钥，该目录已被 `.gitignore` 忽略；也可通过环境变量 `HYPER_KEYSTORE` / `HYPER_STORE_PASS` / `HYPER_KEY_PASS` / `HYPER_KEY_ALIAS` 指定自定义密钥）。
 
 ## 版本记录
+
+### v1.12.0（`versionCode 13`）
+- **方案 B + 方案 C 融合：零压字 `32px` 微缩同色安全区 + 原生 View 树动态真透明（`system_server` `8/8` + `com.android.systemui` `8/8`）**：
+  - **方案 B（`32px` 微缩安全区 + 完整保留 `FORCE_CONSUMING` 标志）**：竖屏默认将 `TYPE_NAVIGATION_BARS` 从原生 `65px` 缩窄一半至 `32px`（在 `keepPx >= 2` 时保留原生 `InsetsSource` flags 不清除 `FORCE_CONSUMING`，确保未适配应用 `DecorView` 留出 `32px` 同色底距绝不压字，已适配 Edge-to-Edge 应用保持真透明且底部更紧凑），同时保持横屏全局、Chrome 全页与 NGA 二级页 `0px` 真透明（NGA 首页 `MainActivity` 走 `compact:` 自动跟随 `32px` 微缩安全区）；支持 `port=<N>px` / `+<N>px` 实时微调高度。
+  - **方案 C（唤醒 HyperOS 4 原生 View 树动态分流 `sf_sampling_mode: -1`）**：将兜底 NBI 通配符规则从 `sf_sampling_mode=1` 升级为 `sf_sampling_mode=-1`，使系统在存在底部 Tab 菜单栏时同色填充 `32px` 微缩安全区，在无底栏且底部为大面积 WebView 时自动触发 `setNavigationBarForceImmersive()` 动态变 `0px` 真透明，其余页面自动回退 `SurfaceFlinger` 实时采样 `32px` 上方 `2px` 填色。
+
+### v1.11.0（`versionCode 12`）
+- **方案 A：横竖屏全局底部真透明 + iOS 比例低底距悬浮小白条（`system_server` `8/8` + `com.android.systemui` `8/8`，零第三方 App 注入）**：
+  - **全局竖屏/横屏 `0px`/`1px` 透明模式**：`TransparentRuleSet` 默认升级为 `all,0px`（竖屏与横屏默认剥离 `65px` `TYPE_NAVIGATION_BARS` 占位），新增 `resolveTargetInsetPx` 与 `InsetsPolicy.stripNavBarInsets` 贴边 `1px` 兼容收缩（`1px` 全局或 `1px:pkg` / `1px:pkg/Activity` 定点）、`whitelist` 保守预设（一键回退 `v1.10.0` 名单制）及 `!pkg` / `!pkg/Activity` 黑名单自动回退 `65px` `SurfaceFlinger` 硬件取色；完整保留输入法弹出、分屏/小窗与三键导航自动退避。
+  - **SystemUI 小白条 iOS 比例与低底距定制**：新增 `HandleStyleConfig` 与独立隔离的 `NavigationHandle.updateHandleWidth`、`QuickswitchOrientedNavHandle.setDeltaRotation` Hook（配合首次 `NavigationBarView` 存量扫描实现热重载即刻生效且零 `onDraw` 开销），默认设为 `width=134dp, landWidth=178dp, height=4.0dp, bottom=4.0dp` 以避开未适配应用底部 Tab 文字，并支持通过 `Settings.Global` 键 `hyper_ios_navbar_handle_style` 免重启实时调参或 `stock` 无损还原。
+
+### v1.10.0（`versionCode 11`）
+- **横屏与竖屏全场景去黑底（双端协同：`system_server` `8/8` + `com.android.systemui` `6/6`）**：
+  - **SystemUI 横竖屏去背景黑底 / 半透明遮罩**：新增独立隔离的 `BarTransitions$BarBackgroundDrawable.draw(Canvas)` Hook，在手势模式（且 `!mIsButtonForcedVisible`）下对横屏与竖屏 `NavigationBarView` 统一通过 `clipRect(0, 0, 0, 0)` 隐藏背景绘制，并联动 `NavigationBarTransitions.onTransition` 在稳态 `MODE_OPAQUE` / `MODE_SEMI_TRANSPARENT`（如悬浮小窗、横屏全屏上滑临时呼出小白条）下保持 `RegionSamplingHelper` 持续采样。
+  - **横屏默认剥离 `65px` 底部占位黑边**：扩展 `TransparentRuleSet` 与 `InsetsPolicy` Hook，通过 `WindowContainer.getConfiguration()`（兼容 Fixed Rotation 第 0 帧）在横屏非输入法、非分屏/小窗态下默认清零 `TYPE_NAVIGATION_BARS` 占位，同时支持 `!pkg` / `!pkg/Activity` 排除以及 `landscape` / `!landscape` 热更新开关；竖屏保持 `v1.9.0` 名单制防压字策略。
+  - **官方云控 `enable=false` 第三方应用兜底 SF 取色**：在 `MiuiNBIController` 中通过直接读取 `mNBIRules` 内 `MiuiNBIRule.mEnableNavigationBarImmersive` 精准区分官方 `enable=true` 与 `enable=false`，保持官方 `enable=true` 特调规则原样放行的同时，为官方表显式 `enable=false` 的第三方应用兜底开启 `65px` 安全区 + `SurfaceFlinger` 硬件取色，消除竖屏 `65px` 纯黑底。
 
 ### v1.9.0（`versionCode 10`）
 - **新增「精准原生透明模式」（方案 A，纯 `system_server`，零第三方 App 注入）**：

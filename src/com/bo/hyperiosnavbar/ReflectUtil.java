@@ -71,11 +71,23 @@ final class ReflectUtil {
         return f.getInt(target);
     }
 
+    static float getFloat(Field f, Object target) throws IllegalAccessException {
+        return f.getFloat(target);
+    }
+
     static long getLong(Field f, Object target) throws IllegalAccessException {
         return f.getLong(target);
     }
 
     static void setBoolean(Field f, Object target, boolean value) throws IllegalAccessException {
         f.setBoolean(target, value);
+    }
+
+    static void setInt(Field f, Object target, int value) throws IllegalAccessException {
+        f.setInt(target, value);
+    }
+
+    static void setFloat(Field f, Object target, float value) throws IllegalAccessException {
+        f.setFloat(target, value);
     }
 }

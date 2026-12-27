@@ -8,17 +8,23 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.content.res.TypedArray;
 import android.database.ContentObserver;
+import android.graphics.Canvas;
 import android.graphics.Insets;
 import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.SurfaceControl;
+import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
@@ -29,14 +35,16 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainHook extends XposedModule {
     private static final String TAG = "HyperIosNavBar";
-    private static final String VERSION = "v1.9.0";
+    private static final String VERSION = "v1.12.0";
 
     private static final String PKG_SYSTEMUI = "com.android.systemui";
     private static final String PKG_HOME = "com.miui.home";
@@ -62,17 +70,22 @@ public final class MainHook extends XposedModule {
     private static final long SYSUI_LAUNCH_PRETINT_WINDOW_MS = 350L;
     private static final long SYSUI_LUMA_PAUSE_SAFETY_TTL_MS = 2500L;
 
-    // Native HyperOS 4 NBI wildcard rule for Route 1A:
-    // - mode=-1 (DEFAULT, preserves 65px safe area, zero text overlap)
-    // - sf_sampling_mode=1 (hardware SurfaceFlinger pixel sampling)
+    // Native HyperOS 4 NBI wildcard rule for Plan B+C Fusion:
+    // - mode=-1 (DEFAULT: inspect ViewTree first)
+    // - sf_sampling_mode=-1 (SF_DEFAULT: BottomTabMenuView -> match tab bg & keep compact safe area;
+    //   largeWebViewAtBottom without bottom tab -> setNavigationBarForceImmersive() dynamic 0px E2E;
+    //   other pages -> fallback to hardware SurfaceFlinger pixel sampling above compact safe area)
     // - dialogMode=1, popupMode=1, appNavColorDisabled=1
     private static final String DEFAULT_SF_ACTIVITY_RULES_JSON =
-            "{\"*\":{\"mode\":-1,\"sf_sampling_mode\":1,\"dialogMode\":1,\"popupMode\":1,\"appNavColorDisabled\":1}}";
+            "{\"*\":{\"mode\":-1,\"sf_sampling_mode\":-1,\"dialogMode\":1,\"popupMode\":1,\"appNavColorDisabled\":1}}";
     private static final int PER_USER_RANGE = 100000;
     private static final int FIRST_APPLICATION_UID = 10000;
 
-    // Targeted transparent zero-inset constants (verified on HyperOS 4 / Android 17)
+    // Global / targeted transparent zero/1px-inset constants (verified on HyperOS 4 / Android 17)
     private static final String SETTING_TRANSPARENT_RULES = "hyper_ios_navbar_transparent_rules";
+    private static final String SETTING_HANDLE_STYLE = "hyper_ios_navbar_handle_style";
+    private static final float STOCK_PORTRAIT_HANDLE_RATIO = 0.32f;
+    private static final float STOCK_LANDSCAPE_HANDLE_RATIO = 0.21f;
     private static final int FIRST_APPLICATION_WINDOW = 1;
     private static final int LAST_SUB_WINDOW = 1999;
     private static final int NAV_BAR_OPACITY_FORCE_TRANSPARENT = 0;
@@ -171,6 +184,8 @@ public final class MainHook extends XposedModule {
 
     // Cached reflection handles for HyperOS 4 native MiuiNBIController (Route 1A - system_server)
     private Field fNbiContext;
+    private Field fNbiRulesMap;
+    private Field fNbiRuleEnable;
     private Method mNbiHasConfigForPackage;
 
     // Cached reflection handles for targeted InsetsPolicy transparent mode (Route A - system_server)
@@ -179,6 +194,8 @@ public final class MainHook extends XposedModule {
     private Field fSrcInsetsBoundingRects;
     private Constructor<?> cInsetsStateCopy;
     private Constructor<?> cInsetsSourceCopy;
+    private Method mCcGetConfiguration;
+    private Method mCcGetBounds;
     private Method mIsSourceSize;
     private Method mIsSourceAt;
     private Method mIsAddSource;
@@ -200,22 +217,75 @@ public final class MainHook extends XposedModule {
     private volatile boolean mCurrentSysUiNight = false;
     private volatile long mCurrentAppEntryUptimeMs = 0L;
     private volatile boolean mPreTintLockedForEntry = false;
+    private volatile boolean mNavBarBgClipInstalled = false;
+    private final AtomicBoolean mNavBarBgFirstInvalidateDone = new AtomicBoolean(false);
     private final ConcurrentHashMap<String, Boolean> mLastSettledDarkByPkg = new ConcurrentHashMap<>();
 
     private Class<?> clsSysUiNavBar;
+    private Class<?> clsSysUiNavBarView;
     private Field fNbtNavBarMode;
     private Field fNbtListeners;
     private Field fNbtLightTransCtrl;
+    private Field fNbtView;
     private Field fNbNavBarTransitions;
     private Field fNbRegionSamplingHelper;
     private Field fNbSamplingBounds;
     private Field fNbNavBarMode;
     private Field fNbContext;
     private Field fLbtcDarkIntensity;
+    private Field fNbvNavBarMode;
+    private Field fNbvEdgeBackHandler;
+    private Field fEbghButtonForcedVisible;
     private Method mBarApplyModeBackground;
     private Method mNbtApplyLightsOut;
     private Method mRshStart;
     private Method mLbtcSetIconsDark;
+
+    private static final class OrigMainHandle {
+        final float bottomPx;
+        final float radiusPx;
+        final int lpWidth;
+        final float density;
+
+        OrigMainHandle(float bottomPx, float radiusPx, int lpWidth, float density) {
+            this.bottomPx = bottomPx;
+            this.radiusPx = radiusPx;
+            this.lpWidth = lpWidth;
+            this.density = density > 0.0f ? density : 1.0f;
+        }
+    }
+
+    private static final class OrigOrientedHandle {
+        final int widthPx;
+        final float bottomPx;
+        final float radiusPx;
+        final float density;
+
+        OrigOrientedHandle(int widthPx, float bottomPx, float radiusPx, float density) {
+            this.widthPx = widthPx;
+            this.bottomPx = bottomPx;
+            this.radiusPx = radiusPx;
+            this.density = density > 0.0f ? density : 1.0f;
+        }
+    }
+
+    private volatile HandleStyleConfig mHandleStyle = HandleStyleConfig.DEFAULT;
+    private final AtomicBoolean mHandleObserverStarted = new AtomicBoolean(false);
+    private final AtomicBoolean mInitialHandleSweepDone = new AtomicBoolean(false);
+    private volatile HandlerThread mHandleStyleThread;
+    private volatile ContentObserver mHandleStyleObserver;
+    private volatile Context mHandleStyleContext;
+    private final Object mHandleLock = new Object();
+    private final WeakHashMap<View, OrigMainHandle> mMainHandles = new WeakHashMap<>();
+    private final WeakHashMap<View, OrigOrientedHandle> mOrientedHandles = new WeakHashMap<>();
+
+    private Class<?> clsSysUiNavHandle;
+    private Class<?> clsSysUiQuickswitchHandle;
+    private Field fNhBottom;
+    private Field fNhRadius;
+    private Field fNhHandleWidth;
+    private Field fNhPillGeometryDirty;
+    private Field fQhWidth;
 
     // ---- Opt-in App-process E2E bypass & NBI init reflection handles ----
     private Method mDecorGetPhoneWindow;
@@ -287,6 +357,7 @@ public final class MainHook extends XposedModule {
     @Override
     public boolean onHotReloading(HotReloadingParam param) {
         stopTransparentRulesObserver();
+        stopHandleStyleObserver(true);
         param.setSavedInstanceState(mProcessClassLoader);
         info("onHotReloading: saving ClassLoader");
         return true;
@@ -327,6 +398,11 @@ public final class MainHook extends XposedModule {
         mCurrentSysUiNight = false;
         mCurrentAppEntryUptimeMs = 0L;
         mPreTintLockedForEntry = false;
+        mNavBarBgClipInstalled = false;
+        mNavBarBgFirstInvalidateDone.set(false);
+        stopHandleStyleObserver(false);
+        mHandleStyle = HandleStyleConfig.DEFAULT;
+        mInitialHandleSweepDone.set(false);
 
         if (param.isSystemServer()) {
             if (cl != null) {
@@ -990,6 +1066,15 @@ public final class MainHook extends XposedModule {
             Class<?> clsNbiController = ReflectUtil.loadClass(cl, "com.android.nbi.MiuiNBIController");
             fNbiContext = ReflectUtil.findField(clsNbiController, "mContext");
             mNbiHasConfigForPackage = ReflectUtil.findMethod(clsNbiController, "hasNBIConfigForPackage", String.class);
+            try {
+                fNbiRulesMap = ReflectUtil.findField(clsNbiController, "mNBIRules");
+                Class<?> clsNbiRule = ReflectUtil.loadClass(cl, "com.android.nbi.MiuiNBIRule");
+                fNbiRuleEnable = ReflectUtil.findField(clsNbiRule, "mEnableNavigationBarImmersive");
+            } catch (Throwable t) {
+                fNbiRulesMap = null;
+                fNbiRuleEnable = null;
+                warn("MiuiNBIRule direct enable field unavailable: " + t.getMessage());
+            }
 
             Method mGetSystemRules = ReflectUtil.findMethod(clsNbiController, "getSystemNBIRules", String.class);
             hook(mGetSystemRules)
@@ -1006,8 +1091,11 @@ public final class MainHook extends XposedModule {
 
                             Bundle bundle = (res instanceof Bundle) ? (Bundle) res : null;
                             // Respect Xiaomi official NBI rules verbatim when a package is configured
-                            // (including per-Activity rules, disableVersionCode, or explicit enable=false).
-                            if (bundle != null && !bundle.isEmpty()) {
+                            // with enable=true (preserving per-Activity rules and disableVersionCode).
+                            // Packages omitted from the official table OR explicitly marked enable=false
+                            // (which would otherwise render a 65px solid black bar in portrait) fall
+                            // through to our 65px safe-area SurfaceFlinger sampling rule below.
+                            if (isOfficiallyEnabledNbiPackage(controller, pkgName, bundle)) {
                                 return res;
                             }
 
@@ -1015,7 +1103,7 @@ public final class MainHook extends XposedModule {
                                 return res;
                             }
 
-                            // For unadapted third-party packages not in Xiaomi's official table:
+                            // For unadapted or cloud-disabled third-party packages:
                             // preserve 65px safe area (mode=-1) and enable SurfaceFlinger sampling
                             // 2px above the safe area (sf_sampling_mode=1). Apps that already implement
                             // their own immersive/E2E layout are skipped natively by DecorViewImmersiveImpl
@@ -1030,7 +1118,7 @@ public final class MainHook extends XposedModule {
                             return res;
                         }
                     });
-            info("hook installed: MiuiNBIController.getSystemNBIRules (Route 1A native NBI + SF sampling)");
+            info("hook installed: MiuiNBIController.getSystemNBIRules (Route 1A native NBI + SF sampling incl. disabled fallback)");
             installed++;
 
             Method mIsEnable = ReflectUtil.findMethod(clsNbiController, "isEnableNavigationBarImmersive", String.class);
@@ -1046,7 +1134,7 @@ public final class MainHook extends XposedModule {
                             if (!(arg0 instanceof String)) return res;
                             String pkgName = (String) arg0;
                             if (pkgName.isEmpty()) return res;
-                            if (Boolean.TRUE.equals(mNbiHasConfigForPackage.invoke(controller, pkgName))) {
+                            if (isOfficiallyEnabledNbiPackage(controller, pkgName, null)) {
                                 return res;
                             }
                             if (isThirdPartyPackage(controller, pkgName)) {
@@ -1057,7 +1145,7 @@ public final class MainHook extends XposedModule {
                         }
                         return res;
                     });
-            info("hook installed: MiuiNBIController.isEnableNavigationBarImmersive (Route 1A fallback)");
+            info("hook installed: MiuiNBIController.isEnableNavigationBarImmersive (Route 1A fallback incl. disabled)");
             installed++;
         } catch (Throwable t) {
             error("hookNativeNbiSfSampling failed", t);
@@ -1076,6 +1164,25 @@ public final class MainHook extends XposedModule {
         } catch (Throwable t) {
             warn("unable to read persist.navcolor.* sysprops: " + t.getMessage());
         }
+    }
+
+    private boolean isOfficiallyEnabledNbiPackage(Object controller, String pkgName, Bundle fallbackBundle) {
+        if (controller == null || pkgName == null || pkgName.isEmpty()) return false;
+        if (fNbiRulesMap != null && fNbiRuleEnable != null) {
+            try {
+                Object mapObj = ReflectUtil.getObject(fNbiRulesMap, controller);
+                if (mapObj instanceof Map) {
+                    Object rule = ((Map<?, ?>) mapObj).get(pkgName);
+                    if (rule == null) return false;
+                    return Boolean.TRUE.equals(ReflectUtil.getObject(fNbiRuleEnable, rule));
+                }
+            } catch (Throwable t) {
+                warn("isOfficiallyEnabledNbiPackage error for " + pkgName + ": " + t.getMessage());
+            }
+        }
+        return fallbackBundle != null
+                && !fallbackBundle.isEmpty()
+                && fallbackBundle.getBoolean("enable", false);
     }
 
     private boolean isThirdPartyPackage(Object controller, String pkgName) {
@@ -1108,9 +1215,23 @@ public final class MainHook extends XposedModule {
             Class<?> clsInsetsPolicy = ReflectUtil.loadClass(cl, "com.android.server.wm.InsetsPolicy");
             Class<?> clsWindowState = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowState");
             Class<?> clsWindowToken = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowToken");
+            Class<?> clsWindowContainer = ReflectUtil.loadClass(cl, "com.android.server.wm.WindowContainer");
             Class<?> clsActivityRecord = ReflectUtil.loadClass(cl, "com.android.server.wm.ActivityRecord");
             Class<?> clsInsetsState = ReflectUtil.loadClass(cl, "android.view.InsetsState");
             Class<?> clsInsetsSource = ReflectUtil.loadClass(cl, "android.view.InsetsSource");
+
+            try {
+                mCcGetConfiguration = ReflectUtil.findMethod(clsWindowContainer, "getConfiguration");
+            } catch (Throwable t) {
+                mCcGetConfiguration = null;
+                warn("WindowContainer.getConfiguration unavailable: " + t.getMessage());
+            }
+            try {
+                mCcGetBounds = ReflectUtil.findMethod(clsWindowContainer, "getBounds");
+            } catch (Throwable t) {
+                mCcGetBounds = null;
+                warn("WindowContainer.getBounds unavailable: " + t.getMessage());
+            }
 
             fDpNavBarOpacityMode = ReflectUtil.findField(clsDisplayPolicy, "mNavBarOpacityMode");
             mDpHasSideGestures = ReflectUtil.findMethod(clsDisplayPolicy, "hasSideGestures");
@@ -1178,15 +1299,16 @@ public final class MainHook extends XposedModule {
                         try {
                             Object policy = chain.getThisObject();
                             Object targetWin = chain.getArg(0);
-                            if (shouldStripNavBarInsetsForWindow(policy, targetWin, result)) {
-                                return stripNavBarInsets(result, true);
+                            int targetPx = resolveTargetNavBarInsetForWindow(policy, targetWin, result);
+                            if (targetPx >= 0) {
+                                return stripNavBarInsets(result, true, targetPx);
                             }
                         } catch (Throwable t) {
                             warn("targeted_transparent_insets_window error: " + t.getMessage());
                         }
                         return result;
                     });
-            info("hook installed: InsetsPolicy.adjustInsetsForWindow (targeted transparent mode: "
+            info("hook installed: InsetsPolicy.adjustInsetsForWindow (transparent mode: "
                     + mTransparentRules.describe() + ")");
             installed++;
 
@@ -1201,15 +1323,18 @@ public final class MainHook extends XposedModule {
                             Object policy = chain.getThisObject();
                             Object token = chain.getArg(0);
                             Object outState = chain.getArg(1);
-                            if (outState != null && shouldStripNavBarInsetsForToken(policy, token, outState)) {
-                                stripNavBarInsets(outState, false);
+                            if (outState != null) {
+                                int targetPx = resolveTargetNavBarInsetForToken(policy, token, outState);
+                                if (targetPx >= 0) {
+                                    stripNavBarInsets(outState, false, targetPx);
+                                }
                             }
                         } catch (Throwable t) {
                             warn("targeted_transparent_insets_metrics error: " + t.getMessage());
                         }
                         return res;
                     });
-            info("hook installed: InsetsPolicy.getInsetsForWindowMetrics (targeted transparent mode)");
+            info("hook installed: InsetsPolicy.getInsetsForWindowMetrics (transparent mode)");
             installed++;
         } catch (Throwable t) {
             error("hookTargetedTransparentInsets failed", t);
@@ -1341,24 +1466,69 @@ public final class MainHook extends XposedModule {
         return false;
     }
 
-    private boolean shouldStripNavBarInsetsForWindow(Object insetsPolicy, Object targetWin, Object state)
+    private boolean isLandscapeContainer(Object container, Object insetsPolicy) {
+        int res = resolveOrientationFlag(container);
+        if (res != 0) return res > 0;
+        if (insetsPolicy != null) {
+            try {
+                Object dc = ReflectUtil.getObject(fIpDisplayContent, insetsPolicy);
+                res = resolveOrientationFlag(dc);
+                if (res != 0) return res > 0;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    // Returns +1 for landscape, -1 for portrait, 0 if undetermined
+    private int resolveOrientationFlag(Object wc) {
+        if (wc == null) return 0;
+        try {
+            if (mCcGetConfiguration != null) {
+                Object cfgObj = mCcGetConfiguration.invoke(wc);
+                if (cfgObj instanceof Configuration) {
+                    Configuration cfg = (Configuration) cfgObj;
+                    if (cfg.orientation == Configuration.ORIENTATION_LANDSCAPE) return 1;
+                    if (cfg.orientation == Configuration.ORIENTATION_PORTRAIT) return -1;
+                    if (cfg.screenWidthDp > 0 && cfg.screenHeightDp > 0 && cfg.screenWidthDp != cfg.screenHeightDp) {
+                        return cfg.screenWidthDp > cfg.screenHeightDp ? 1 : -1;
+                    }
+                }
+            }
+            if (mCcGetBounds != null) {
+                Object boundsObj = mCcGetBounds.invoke(wc);
+                if (boundsObj instanceof Rect) {
+                    Rect b = (Rect) boundsObj;
+                    if (!b.isEmpty() && b.width() != b.height()) {
+                        return b.width() > b.height() ? 1 : -1;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private int resolveTargetNavBarInsetForWindow(Object insetsPolicy, Object targetWin, Object state)
             throws Throwable {
-        if (targetWin == null) return false;
+        if (targetWin == null) return -1;
         TransparentRuleSet rules = mTransparentRules;
-        if (rules == null || (rules.isEmpty() && mTransparentObserverStarted.get())) return false;
-        if (!isGestureNavOnDefaultDisplay(insetsPolicy)) return false;
+        if (rules == null || (rules.isDisabled() && mTransparentObserverStarted.get())) return -1;
+        if (!isGestureNavOnDefaultDisplay(insetsPolicy)) return -1;
         rules = mTransparentRules;
-        if (rules == null || rules.isEmpty()) return false;
-        if (ReflectUtil.getBoolean(fWsIsImWindow, targetWin)) return false;
+        if (rules == null || rules.isDisabled()) return -1;
+        if (ReflectUtil.getBoolean(fWsIsImWindow, targetWin)) return -1;
         WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) ReflectUtil.getObject(fWsAttrs, targetWin);
-        if (attrs == null) return false;
+        if (attrs == null) return -1;
         int type = attrs.type;
-        if (type < FIRST_APPLICATION_WINDOW || type > LAST_SUB_WINDOW) return false;
-        if (Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(targetWin))) return false;
-        if (Boolean.TRUE.equals(mWcInMultiWindowMode.invoke(targetWin))) return false;
+        if (type < FIRST_APPLICATION_WINDOW || type > LAST_SUB_WINDOW) return -1;
+        if (Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(targetWin))) return -1;
+        if (Boolean.TRUE.equals(mWcInMultiWindowMode.invoke(targetWin))) return -1;
 
         Object dc = ReflectUtil.getObject(fIpDisplayContent, insetsPolicy);
-        if (isImeVisibleForState(dc, state)) return false;
+        if (isImeVisibleForState(dc, state)) return -1;
+
+        boolean isLandscape = isLandscapeContainer(targetWin, insetsPolicy);
 
         String pkg = null;
         String cls = null;
@@ -1374,33 +1544,35 @@ public final class MainHook extends XposedModule {
             pkg = attrs.packageName;
             cls = TransparentRuleSet.extractClassNameFromTitle(pkg, attrs.getTitle());
         }
-        return rules.matches(pkg, cls);
+        return rules.resolveTargetInsetPx(pkg, cls, isLandscape);
     }
 
-    private boolean shouldStripNavBarInsetsForToken(Object insetsPolicy, Object token, Object state)
+    private int resolveTargetNavBarInsetForToken(Object insetsPolicy, Object token, Object state)
             throws Throwable {
-        if (token == null) return false;
+        if (token == null) return -1;
         TransparentRuleSet rules = mTransparentRules;
-        if (rules == null || (rules.isEmpty() && mTransparentObserverStarted.get())) return false;
-        if (!isGestureNavOnDefaultDisplay(insetsPolicy)) return false;
+        if (rules == null || (rules.isDisabled() && mTransparentObserverStarted.get())) return -1;
+        if (!isGestureNavOnDefaultDisplay(insetsPolicy)) return -1;
         rules = mTransparentRules;
-        if (rules == null || rules.isEmpty()) return false;
+        if (rules == null || rules.isDisabled()) return -1;
         int windowType = ReflectUtil.getInt(fWtWindowType, token);
-        if (windowType < FIRST_APPLICATION_WINDOW || windowType > LAST_SUB_WINDOW) return false;
-        if (Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(token))) return false;
-        if (Boolean.TRUE.equals(mWcInMultiWindowMode.invoke(token))) return false;
+        if (windowType < FIRST_APPLICATION_WINDOW || windowType > LAST_SUB_WINDOW) return -1;
+        if (Boolean.TRUE.equals(mWcIsActivityTypeHomeOrRecents.invoke(token))) return -1;
+        if (Boolean.TRUE.equals(mWcInMultiWindowMode.invoke(token))) return -1;
 
         Object dc = ReflectUtil.getObject(fIpDisplayContent, insetsPolicy);
-        if (isImeVisibleForState(dc, state)) return false;
+        if (isImeVisibleForState(dc, state)) return -1;
+
+        boolean isLandscape = isLandscapeContainer(token, insetsPolicy);
 
         Object ar = mWtAsActivityRecord != null ? mWtAsActivityRecord.invoke(token) : null;
-        if (ar == null) return false;
+        if (ar == null) return -1;
         ComponentName cn = (ComponentName) ReflectUtil.getObject(fArActivityComponent, ar);
-        if (cn == null) return false;
-        return rules.matches(cn.getPackageName(), cn.getClassName());
+        if (cn == null) return -1;
+        return rules.resolveTargetInsetPx(cn.getPackageName(), cn.getClassName(), isLandscape);
     }
 
-    private Object stripNavBarInsets(Object state, boolean cloneStateBeforeMutate) throws Throwable {
+    private Object stripNavBarInsets(Object state, boolean cloneStateBeforeMutate, int keepPx) throws Throwable {
         int size = (Integer) mIsSourceSize.invoke(state);
         if (size <= 0) return state;
 
@@ -1415,6 +1587,59 @@ public final class MainHook extends XposedModule {
             Rect frame = (Rect) mSrcGetFrame.invoke(src);
             Rect visFrame = (Rect) mSrcGetVisibleFrame.invoke(src);
             Object attached = mSrcGetAttachedInsets != null ? mSrcGetAttachedInsets.invoke(src) : null;
+
+            if (keepPx > 0) {
+                if (frame == null || frame.isEmpty()) continue;
+                Rect targetRect;
+                Insets targetInsets;
+                if (frame.width() >= frame.height()) {
+                    int top = Math.max(frame.top, frame.bottom - keepPx);
+                    targetRect = new Rect(frame.left, top, frame.right, frame.bottom);
+                    targetInsets = Insets.of(0, 0, 0, targetRect.height());
+                } else if (frame.left > 0) {
+                    int left = Math.max(frame.left, frame.right - keepPx);
+                    targetRect = new Rect(left, frame.top, frame.right, frame.bottom);
+                    targetInsets = Insets.of(0, 0, targetRect.width(), 0);
+                } else {
+                    int right = Math.min(frame.right, frame.left + keepPx);
+                    targetRect = new Rect(frame.left, frame.top, right, frame.bottom);
+                    targetInsets = Insets.of(targetRect.width(), 0, 0, 0);
+                }
+                boolean alreadyShrunk = targetRect.equals(frame)
+                        && (visFrame == null || targetRect.equals(visFrame))
+                        && (attached == null || Insets.NONE.equals(attached) || targetInsets.equals(attached));
+                if (alreadyShrunk) continue;
+
+                if (!stateCloned) {
+                    out = cInsetsStateCopy.newInstance(out);
+                    stateCloned = true;
+                }
+                Object copy = cInsetsSourceCopy.newInstance(src);
+                mSrcSetFrame.invoke(copy, targetRect.left, targetRect.top, targetRect.right, targetRect.bottom);
+                if (visFrame != null) {
+                    mSrcSetVisibleFrame.invoke(copy, new Rect(targetRect));
+                }
+                if (mSrcSetAttachedInsets != null && attached != null && !Insets.NONE.equals(attached)) {
+                    mSrcSetAttachedInsets.invoke(copy, targetInsets);
+                }
+                if (mSrcSetBoundingRects != null) {
+                    mSrcSetBoundingRects.invoke(copy, (Object) null);
+                }
+                if (fSrcInsetsBoundingRects != null) {
+                    fSrcInsetsBoundingRects.set(copy, null);
+                }
+                // Only clear FORCE_CONSUMING & suppress scrim for 1px compat full-transparent mode.
+                // For >=2px compact safe area (Plan B, default 32px), preserve stock flags verbatim so
+                // unadapted apps consume the 32px margin (0% text overlap) and run NBI color extension,
+                // while E2E apps remain truly transparent with a tighter 32px bottom inset.
+                if (keepPx <= 1 && mSrcSetFlags != null) {
+                    mSrcSetFlags.invoke(copy, INSETS_FLAG_SUPPRESS_SCRIM,
+                            INSETS_FLAG_SUPPRESS_SCRIM | INSETS_FLAG_FORCE_CONSUMING);
+                }
+                mIsAddSource.invoke(out, copy);
+                continue;
+            }
+
             boolean alreadyZero = (frame == null || frame.isEmpty())
                     && (visFrame == null || visFrame.isEmpty())
                     && (attached == null || Insets.NONE.equals(attached));
@@ -1461,6 +1686,12 @@ public final class MainHook extends XposedModule {
             fNbtNavBarMode = ReflectUtil.findField(clsNbt, "mNavBarMode");
             fNbtListeners = ReflectUtil.findField(clsNbt, "mListeners");
             fNbtLightTransCtrl = ReflectUtil.findField(clsNbt, "mLightTransitionsController");
+            try {
+                fNbtView = ReflectUtil.findField(clsNbt, "mView");
+            } catch (Throwable t) {
+                fNbtView = null;
+                warn("NavigationBarTransitions.mView unavailable: " + t.getMessage());
+            }
             fNbNavBarTransitions = ReflectUtil.findField(clsSysUiNavBar, "mNavigationBarTransitions");
             fNbRegionSamplingHelper = ReflectUtil.findField(clsSysUiNavBar, "mRegionSamplingHelper");
             fNbSamplingBounds = ReflectUtil.findField(clsSysUiNavBar, "mSamplingBounds");
@@ -1515,9 +1746,13 @@ public final class MainHook extends XposedModule {
                                 // Only keep sampling active when allowed by system_server (not mid-transition).
                                 // Never stop sampling or blast setIconsDark(false, false, false) on transient
                                 // MODE_OPAQUE (4) / MODE_SEMI_TRANSPARENT (1) bar mode changes in gestural mode.
+                                // When BarBackgroundDrawable is clipped transparent, keep RegionSamplingHelper
+                                // active even in steady-state MODE_OPAQUE / MODE_SEMI_TRANSPARENT (e.g. freeform
+                                // floating windows or transient swipe-up bar in fullscreen video/games).
+                                boolean bgClipped = isNavBarBackgroundClippedForTransitions(nbt);
                                 if (isLumaSamplingCurrentlyAllowed()
-                                        && newMode != BAR_MODE_OPAQUE
-                                        && newMode != BAR_MODE_SEMI_TRANSPARENT) {
+                                        && (bgClipped || (newMode != BAR_MODE_OPAQUE
+                                                && newMode != BAR_MODE_SEMI_TRANSPARENT))) {
                                     restartSamplingListeners(nbt);
                                 }
                                 return null;
@@ -1608,7 +1843,550 @@ public final class MainHook extends XposedModule {
         } catch (Throwable t) {
             error("installSystemUiHooks failed", t);
         }
-        info("SystemUI hook installation finished: " + ok + "/5 active");
+        if (hookHideNavBarBackground(cl)) {
+            ok++;
+        }
+        ok += hookCustomNavHandleStyle(cl);
+        info("SystemUI hook installation finished: " + ok + "/8 active");
+    }
+
+    // SysUI Hook 5 (isolated): Clip BarTransitions$BarBackgroundDrawable.draw(Canvas) to (0,0,0,0)
+    // for NavigationBarView in gestural mode (both portrait & landscape) whenever three-button nav
+    // is not forced visible. Eliminates SystemUI's own solid black (MODE_OPAQUE) and translucent
+    // dark scrim (MODE_SEMI_TRANSPARENT) backgrounds while letting BarBackgroundDrawable advance
+    // its internal animation state normally and leaving PhoneStatusBarView / child views untouched.
+    private boolean hookHideNavBarBackground(ClassLoader cl) {
+        try {
+            clsSysUiNavBarView = ReflectUtil.loadClass(
+                    cl, "com.android.systemui.navigationbar.views.NavigationBarView");
+            Class<?> clsEdgeBack = ReflectUtil.loadClass(
+                    cl, "com.android.systemui.navigationbar.gestural.EdgeBackGestureHandler");
+            Class<?> clsBarBgDrawable = ReflectUtil.loadClass(
+                    cl, "com.android.systemui.shared.statusbar.phone.BarTransitions$BarBackgroundDrawable");
+
+            fNbvNavBarMode = ReflectUtil.findField(clsSysUiNavBarView, "mNavBarMode");
+            fNbvEdgeBackHandler = ReflectUtil.findField(clsSysUiNavBarView, "mEdgeBackGestureHandler");
+            fEbghButtonForcedVisible = ReflectUtil.findField(clsEdgeBack, "mIsButtonForcedVisible");
+
+            Method mDraw = ReflectUtil.findMethod(clsBarBgDrawable, "draw", Canvas.class);
+            hook(mDraw)
+                    .setId("sysui_hide_navbar_background")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Canvas clipCanvas = null;
+                        try {
+                            Object self = chain.getThisObject();
+                            Object arg0 = chain.getArg(0);
+                            if (self instanceof Drawable && arg0 instanceof Canvas) {
+                                Drawable.Callback cb = ((Drawable) self).getCallback();
+                                if (cb instanceof View
+                                        && ((View) cb).getBackground() == self
+                                        && shouldClipNavBarViewBackground(cb)) {
+                                    clipCanvas = (Canvas) arg0;
+                                }
+                            }
+                        } catch (Throwable t) {
+                            warn("sysui_hide_navbar_background check error: " + t.getMessage());
+                        }
+                        if (clipCanvas == null) {
+                            return chain.proceed();
+                        }
+                        int saveCount = clipCanvas.save();
+                        try {
+                            clipCanvas.clipRect(0, 0, 0, 0);
+                            return chain.proceed();
+                        } finally {
+                            clipCanvas.restoreToCount(saveCount);
+                        }
+                    });
+            mNavBarBgClipInstalled = true;
+            info("sysui hook installed: BarTransitions$BarBackgroundDrawable.draw (portrait & landscape no-black-bg)");
+            return true;
+        } catch (Throwable t) {
+            mNavBarBgClipInstalled = false;
+            error("hookHideNavBarBackground failed", t);
+            return false;
+        }
+    }
+
+    private boolean shouldClipNavBarViewBackground(Object viewObj) {
+        if (viewObj == null || clsSysUiNavBarView == null || !clsSysUiNavBarView.isInstance(viewObj)) {
+            return false;
+        }
+        maybeSweepHandlesFromNavBarView(viewObj);
+        try {
+            if (ReflectUtil.getInt(fNbvNavBarMode, viewObj) != NAV_BAR_MODE_GESTURAL) {
+                return false;
+            }
+            if (fNbvEdgeBackHandler != null && fEbghButtonForcedVisible != null) {
+                Object ebgh = ReflectUtil.getObject(fNbvEdgeBackHandler, viewObj);
+                if (ebgh != null && ReflectUtil.getBoolean(fEbghButtonForcedVisible, ebgh)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean isNavBarBackgroundClippedForTransitions(Object nbt) {
+        if (!mNavBarBgClipInstalled || nbt == null || fNbtView == null) return false;
+        try {
+            Object viewObj = ReflectUtil.getObject(fNbtView, nbt);
+            maybeSweepHandlesFromNavBarView(viewObj);
+            if (viewObj instanceof View && mNavBarBgFirstInvalidateDone.compareAndSet(false, true)) {
+                ((View) viewObj).postInvalidate();
+            }
+            return shouldClipNavBarViewBackground(viewObj);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    // SysUI Hook 6A & 6B (isolated): iOS-proportioned gesture pill & low 4dp bottom gap
+    // (width=134dp, landWidth=178dp, height=4dp, bottom=4dp -> top edge at 8dp/26px so the
+    // floating pill sits cleanly below unadapted apps' bottom tab text), live-configurable
+    // via Settings.Global key "hyper_ios_navbar_handle_style".
+    private int hookCustomNavHandleStyle(ClassLoader cl) {
+        int installed = 0;
+        try {
+            clsSysUiNavHandle = ReflectUtil.loadClass(
+                    cl, "com.android.systemui.navigationbar.gestural.NavigationHandle");
+            fNhBottom = ReflectUtil.findField(clsSysUiNavHandle, "mBottom");
+            fNhRadius = ReflectUtil.findField(clsSysUiNavHandle, "mRadius");
+            fNhHandleWidth = ReflectUtil.findField(clsSysUiNavHandle, "mHandleWidth");
+            try {
+                fNhPillGeometryDirty = ReflectUtil.findField(clsSysUiNavHandle, "mPillGeometryDirty");
+            } catch (NoSuchFieldException ignored) {
+                fNhPillGeometryDirty = null;
+            }
+            try {
+                clsSysUiQuickswitchHandle = ReflectUtil.loadClass(
+                        cl, "com.android.systemui.navigationbar.gestural.QuickswitchOrientedNavHandle");
+                fQhWidth = ReflectUtil.findField(clsSysUiQuickswitchHandle, "mWidth");
+            } catch (Throwable t) {
+                clsSysUiQuickswitchHandle = null;
+                fQhWidth = null;
+                warn("QuickswitchOrientedNavHandle reflection skipped: " + t.getMessage());
+            }
+
+            Method mUpdateWidth = ReflectUtil.findMethod(clsSysUiNavHandle, "updateHandleWidth");
+            hook(mUpdateWidth)
+                    .setId("sysui_custom_handle_width")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object res = chain.proceed();
+                        try {
+                            Object self = chain.getThisObject();
+                            if (self instanceof View) {
+                                View view = (View) self;
+                                ensureHandleStyleObserverStarted(view.getContext());
+                                boolean changed = applyHandleStyleToView(view, view.isAttachedToWindow());
+                                if (changed) {
+                                    return Boolean.TRUE;
+                                }
+                            }
+                        } catch (Throwable t) {
+                            warn("sysui_custom_handle_width error: " + t.getMessage());
+                        }
+                        return res;
+                    });
+            info("sysui hook installed: NavigationHandle.updateHandleWidth (" + mHandleStyle.describe() + ")");
+            installed++;
+
+            if (clsSysUiQuickswitchHandle != null && fQhWidth != null) {
+                try {
+                    Method mSetDeltaRot = ReflectUtil.findMethod(
+                            clsSysUiQuickswitchHandle, "setDeltaRotation", int.class);
+                    hook(mSetDeltaRot)
+                            .setId("sysui_custom_oriented_handle")
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                Object res = chain.proceed();
+                                try {
+                                    Object self = chain.getThisObject();
+                                    if (self instanceof View) {
+                                        View view = (View) self;
+                                        ensureHandleStyleObserverStarted(view.getContext());
+                                        applyHandleStyleToView(view, true);
+                                    }
+                                } catch (Throwable t) {
+                                    warn("sysui_custom_oriented_handle error: " + t.getMessage());
+                                }
+                                return res;
+                            });
+                    info("sysui hook installed: QuickswitchOrientedNavHandle.setDeltaRotation");
+                    installed++;
+                } catch (Throwable t) {
+                    warn("hook QuickswitchOrientedNavHandle.setDeltaRotation skipped: " + t.getMessage());
+                }
+            }
+        } catch (Throwable t) {
+            error("hookCustomNavHandleStyle failed", t);
+        }
+        return installed;
+    }
+
+    private void maybeSweepHandlesFromNavBarView(Object viewObj) {
+        if (mInitialHandleSweepDone.get() || clsSysUiNavHandle == null || !(viewObj instanceof View)) {
+            return;
+        }
+        if (!mInitialHandleSweepDone.compareAndSet(false, true)) {
+            return;
+        }
+        final View root = (View) viewObj;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sweepAndApplyHandlesOnUiThread(root);
+        } else {
+            root.post(() -> sweepAndApplyHandlesOnUiThread(root));
+        }
+    }
+
+    private void sweepAndApplyHandlesOnUiThread(View root) {
+        if (root == null || clsSysUiNavHandle == null) return;
+        try {
+            ensureHandleStyleObserverStarted(root.getContext());
+            List<View> found = new ArrayList<>(2);
+            collectHandleViews(root, found);
+            if (found.isEmpty()) {
+                mInitialHandleSweepDone.set(false);
+                return;
+            }
+            for (int i = 0; i < found.size(); i++) {
+                applyHandleStyleToView(found.get(i), true);
+            }
+        } catch (Throwable t) {
+            warn("sweepAndApplyHandlesOnUiThread error: " + t.getMessage());
+        }
+    }
+
+    private void collectHandleViews(View v, List<View> out) {
+        if (v == null) return;
+        if (clsSysUiNavHandle != null && clsSysUiNavHandle.isInstance(v)) {
+            out.add(v);
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            int count = vg.getChildCount();
+            for (int i = 0; i < count; i++) {
+                collectHandleViews(vg.getChildAt(i), out);
+            }
+        }
+    }
+
+    private boolean applyHandleStyleToView(View view, boolean invalidateView) throws Throwable {
+        if (view == null || clsSysUiNavHandle == null || !clsSysUiNavHandle.isInstance(view)) {
+            return false;
+        }
+        if (view.getResources() == null) return false;
+        DisplayMetrics dm = view.getResources().getDisplayMetrics();
+        if (dm == null || dm.density <= 0.0f) return false;
+
+        float density = dm.density;
+        Configuration cfg = view.getResources().getConfiguration();
+        boolean isLandscape = (cfg != null && cfg.orientation == Configuration.ORIENTATION_LANDSCAPE)
+                || (dm.widthPixels > dm.heightPixels
+                        && (cfg == null || cfg.orientation != Configuration.ORIENTATION_PORTRAIT));
+        HandleStyleConfig style = mHandleStyle;
+        boolean onUiThread = Looper.myLooper() == Looper.getMainLooper();
+
+        if (clsSysUiQuickswitchHandle != null
+                && fQhWidth != null
+                && clsSysUiQuickswitchHandle.isInstance(view)) {
+            int curW = ReflectUtil.getInt(fQhWidth, view);
+            float curBottom = ReflectUtil.getFloat(fNhBottom, view);
+            float curRadius = ReflectUtil.getFloat(fNhRadius, view);
+            OrigOrientedHandle orig;
+            synchronized (mHandleLock) {
+                orig = mOrientedHandles.get(view);
+                if (orig == null) {
+                    orig = new OrigOrientedHandle(curW, curBottom, curRadius, density);
+                    mOrientedHandles.put(view, orig);
+                }
+            }
+            float scale = density / orig.density;
+            int targetW;
+            float targetBottom;
+            float targetRadius;
+            if (style == null || !style.isEnabled()) {
+                targetW = Math.round(orig.widthPx * scale);
+                targetBottom = orig.bottomPx * scale;
+                targetRadius = orig.radiusPx * scale;
+            } else {
+                float wDp = isLandscape ? style.getLandWidthDp() : style.getWidthDp();
+                targetW = wDp > 0.0f ? Math.round(wDp * density) : Math.round(orig.widthPx * scale);
+                targetBottom = style.getBottomDp() * density;
+                targetRadius = style.getRadiusDp() * density;
+            }
+            boolean changed = (curW != targetW)
+                    || (Math.abs(curBottom - targetBottom) > 0.05f)
+                    || (Math.abs(curRadius - targetRadius) > 0.05f);
+            if (changed) {
+                ReflectUtil.setInt(fQhWidth, view, targetW);
+                ReflectUtil.setFloat(fNhBottom, view, targetBottom);
+                ReflectUtil.setFloat(fNhRadius, view, targetRadius);
+                if (invalidateView) {
+                    markHandleDirtyAndInvalidate(view, onUiThread);
+                }
+            }
+            return changed;
+        }
+
+        float curW = ReflectUtil.getFloat(fNhHandleWidth, view);
+        float curBottom = ReflectUtil.getFloat(fNhBottom, view);
+        float curRadius = ReflectUtil.getFloat(fNhRadius, view);
+        ViewGroup.LayoutParams lp = view.getLayoutParams();
+        int curLpW = lp != null ? lp.width : ViewGroup.LayoutParams.WRAP_CONTENT;
+
+        OrigMainHandle orig;
+        synchronized (mHandleLock) {
+            orig = mMainHandles.get(view);
+            if (orig == null) {
+                orig = new OrigMainHandle(curBottom, curRadius, curLpW, density);
+                mMainHandles.put(view, orig);
+            }
+        }
+
+        float scale = density / orig.density;
+        float stockRatio = isLandscape ? STOCK_LANDSCAPE_HANDLE_RATIO : STOCK_PORTRAIT_HANDLE_RATIO;
+        float stockWidthPx = dm.widthPixels > 0 ? (dm.widthPixels * stockRatio) : curW;
+
+        float targetW;
+        float targetBottom;
+        float targetRadius;
+        if (style == null || !style.isEnabled()) {
+            targetW = stockWidthPx;
+            targetBottom = orig.bottomPx * scale;
+            targetRadius = orig.radiusPx * scale;
+        } else {
+            float wDp = isLandscape ? style.getLandWidthDp() : style.getWidthDp();
+            targetW = wDp > 0.0f ? (wDp * density) : stockWidthPx;
+            targetBottom = style.getBottomDp() * density;
+            targetRadius = style.getRadiusDp() * density;
+        }
+
+        boolean changed = (Math.abs(curW - targetW) > 0.05f)
+                || (Math.abs(curBottom - targetBottom) > 0.05f)
+                || (Math.abs(curRadius - targetRadius) > 0.05f);
+        if (changed) {
+            ReflectUtil.setFloat(fNhHandleWidth, view, targetW);
+            ReflectUtil.setFloat(fNhBottom, view, targetBottom);
+            ReflectUtil.setFloat(fNhRadius, view, targetRadius);
+            if (fNhPillGeometryDirty != null) {
+                ReflectUtil.setBoolean(fNhPillGeometryDirty, view, true);
+            }
+        }
+
+        if (onUiThread && lp != null && orig.lpWidth > 0) {
+            int desiredLpW;
+            if (style == null || !style.isEnabled()) {
+                desiredLpW = Math.round(orig.lpWidth * scale);
+            } else {
+                int minReq = (int) Math.ceil(targetW * 1.15f);
+                desiredLpW = Math.max(Math.round(orig.lpWidth * scale), minReq);
+            }
+            if (lp.width != desiredLpW) {
+                lp.width = desiredLpW;
+                view.setLayoutParams(lp);
+                changed = true;
+            }
+        }
+
+        if (changed && invalidateView) {
+            markHandleDirtyAndInvalidate(view, onUiThread);
+        }
+        return changed;
+    }
+
+    private void markHandleDirtyAndInvalidate(View view, boolean onUiThread) {
+        try {
+            if (fNhPillGeometryDirty != null) {
+                ReflectUtil.setBoolean(fNhPillGeometryDirty, view, true);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (onUiThread) {
+            view.invalidate();
+        } else {
+            view.postInvalidate();
+        }
+    }
+
+    private void ensureHandleStyleObserverStarted(Context ctx) {
+        if (ctx == null) return;
+        if (!mHandleObserverStarted.compareAndSet(false, true)) return;
+        try {
+            final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            HandlerThread ht = new HandlerThread("HyperIosNavBar-Handle");
+            ht.setDaemon(true);
+            ht.start();
+            Handler handler = new Handler(ht.getLooper());
+            mHandleStyleThread = ht;
+            mHandleStyleContext = appCtx;
+
+            handler.post(() -> {
+                if (mHandleStyleThread != ht) return;
+                reloadHandleStyleFromSettings(appCtx);
+                if (mHandleStyleThread != ht) return;
+                try {
+                    ContentResolver cr = appCtx.getContentResolver();
+                    if (cr != null) {
+                        Uri uri = Settings.Global.getUriFor(SETTING_HANDLE_STYLE);
+                        ContentObserver observer = new ContentObserver(handler) {
+                            @Override
+                            public void onChange(boolean selfChange) {
+                                reloadHandleStyleFromSettings(appCtx);
+                            }
+                        };
+                        cr.registerContentObserver(uri, false, observer);
+                        if (mHandleStyleThread != ht) {
+                            cr.unregisterContentObserver(observer);
+                            return;
+                        }
+                        mHandleStyleObserver = observer;
+                    }
+                } catch (Throwable t) {
+                    warn("register handle style observer failed: " + t.getMessage());
+                }
+            });
+        } catch (Throwable t) {
+            mHandleObserverStarted.set(false);
+            warn("start handle style thread failed: " + t.getMessage());
+        }
+    }
+
+    private void reloadHandleStyleFromSettings(Context ctx) {
+        if (ctx == null) return;
+        try {
+            ContentResolver cr = ctx.getContentResolver();
+            String raw = cr != null ? Settings.Global.getString(cr, SETTING_HANDLE_STYLE) : null;
+            HandleStyleConfig next = HandleStyleConfig.fromSettingValue(raw);
+            mHandleStyle = next;
+            info("handle style active: " + next.describe()
+                    + (raw != null && !raw.trim().isEmpty() ? " (override)" : " (default)"));
+            new Handler(Looper.getMainLooper()).post(this::refreshTrackedHandlesOnUiThread);
+        } catch (Throwable t) {
+            warn("reload handle style failed: " + t.getMessage());
+        }
+    }
+
+    private void refreshTrackedHandlesOnUiThread() {
+        List<View> views = new ArrayList<>();
+        synchronized (mHandleLock) {
+            views.addAll(mMainHandles.keySet());
+            views.addAll(mOrientedHandles.keySet());
+        }
+        for (int i = 0; i < views.size(); i++) {
+            View v = views.get(i);
+            if (v == null) continue;
+            try {
+                applyHandleStyleToView(v, true);
+            } catch (Throwable t) {
+                warn("refreshTrackedHandlesOnUiThread error: " + t.getMessage());
+            }
+        }
+    }
+
+    private void stopHandleStyleObserver(boolean restoreViews) {
+        ContentObserver obs = mHandleStyleObserver;
+        Context ctx = mHandleStyleContext;
+        HandlerThread ht = mHandleStyleThread;
+        mHandleStyleObserver = null;
+        mHandleStyleContext = null;
+        mHandleStyleThread = null;
+        mHandleObserverStarted.set(false);
+        if (obs != null && ctx != null) {
+            try {
+                ContentResolver cr = ctx.getContentResolver();
+                if (cr != null) cr.unregisterContentObserver(obs);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (ht != null) {
+            try {
+                ht.quitSafely();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (restoreViews) {
+            restoreTrackedHandlesSynchronously();
+        } else {
+            synchronized (mHandleLock) {
+                mMainHandles.clear();
+                mOrientedHandles.clear();
+            }
+        }
+    }
+
+    // Restores reflected pill fields immediately (safe before hot-reload unhooking so the incoming
+    // module reload captures clean Xiaomi stock values) and schedules UI-thread LayoutParams/redraw.
+    private void restoreTrackedHandlesSynchronously() {
+        List<Map.Entry<View, OrigMainHandle>> mainEntries;
+        List<Map.Entry<View, OrigOrientedHandle>> orientedEntries;
+        synchronized (mHandleLock) {
+            mainEntries = new ArrayList<>(mMainHandles.entrySet());
+            orientedEntries = new ArrayList<>(mOrientedHandles.entrySet());
+            mMainHandles.clear();
+            mOrientedHandles.clear();
+        }
+        boolean onUiThread = Looper.myLooper() == Looper.getMainLooper();
+        for (int i = 0; i < mainEntries.size(); i++) {
+            Map.Entry<View, OrigMainHandle> e = mainEntries.get(i);
+            final View v = e.getKey();
+            final OrigMainHandle orig = e.getValue();
+            if (v == null || orig == null) continue;
+            try {
+                DisplayMetrics dm = v.getResources() != null ? v.getResources().getDisplayMetrics() : null;
+                float density = (dm != null && dm.density > 0.0f) ? dm.density : orig.density;
+                final float scale = density / orig.density;
+                Configuration cfg = v.getResources() != null ? v.getResources().getConfiguration() : null;
+                boolean isLandscape = (cfg != null && cfg.orientation == Configuration.ORIENTATION_LANDSCAPE)
+                        || (dm != null && dm.widthPixels > dm.heightPixels
+                                && (cfg == null || cfg.orientation != Configuration.ORIENTATION_PORTRAIT));
+                float ratio = isLandscape ? STOCK_LANDSCAPE_HANDLE_RATIO : STOCK_PORTRAIT_HANDLE_RATIO;
+                if (dm != null && dm.widthPixels > 0 && fNhHandleWidth != null) {
+                    ReflectUtil.setFloat(fNhHandleWidth, v, dm.widthPixels * ratio);
+                }
+                if (fNhBottom != null) ReflectUtil.setFloat(fNhBottom, v, orig.bottomPx * scale);
+                if (fNhRadius != null) ReflectUtil.setFloat(fNhRadius, v, orig.radiusPx * scale);
+                if (fNhPillGeometryDirty != null) ReflectUtil.setBoolean(fNhPillGeometryDirty, v, true);
+                if (orig.lpWidth > 0) {
+                    final int targetLpW = Math.round(orig.lpWidth * scale);
+                    Runnable restoreLp = () -> {
+                        ViewGroup.LayoutParams lp = v.getLayoutParams();
+                        if (lp != null && lp.width != targetLpW) {
+                            lp.width = targetLpW;
+                            v.setLayoutParams(lp);
+                        }
+                        v.invalidate();
+                    };
+                    if (onUiThread) restoreLp.run();
+                    else v.post(restoreLp);
+                } else {
+                    if (onUiThread) v.invalidate();
+                    else v.postInvalidate();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (int i = 0; i < orientedEntries.size(); i++) {
+            Map.Entry<View, OrigOrientedHandle> e = orientedEntries.get(i);
+            View v = e.getKey();
+            OrigOrientedHandle orig = e.getValue();
+            if (v == null || orig == null) continue;
+            try {
+                DisplayMetrics dm = v.getResources() != null ? v.getResources().getDisplayMetrics() : null;
+                float density = (dm != null && dm.density > 0.0f) ? dm.density : orig.density;
+                float scale = density / orig.density;
+                if (fQhWidth != null) ReflectUtil.setInt(fQhWidth, v, Math.round(orig.widthPx * scale));
+                if (fNhBottom != null) ReflectUtil.setFloat(fNhBottom, v, orig.bottomPx * scale);
+                if (fNhRadius != null) ReflectUtil.setFloat(fNhRadius, v, orig.radiusPx * scale);
+                if (onUiThread) v.invalidate();
+                else v.postInvalidate();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private boolean isLumaSamplingCurrentlyAllowed() {
@@ -1713,6 +2491,18 @@ public final class MainHook extends XposedModule {
             throws Throwable {
         if (navBar == null || displayId != 0) return;
         if (ReflectUtil.getInt(fNbNavBarMode, navBar) != NAV_BAR_MODE_GESTURAL) return;
+        if (fNbtView != null && (!mInitialHandleSweepDone.get() || !mNavBarBgFirstInvalidateDone.get())) {
+            Object nbtObj = ReflectUtil.getObject(fNbNavBarTransitions, navBar);
+            if (nbtObj != null) {
+                Object viewObj = ReflectUtil.getObject(fNbtView, nbtObj);
+                maybeSweepHandlesFromNavBarView(viewObj);
+                if (mNavBarBgClipInstalled
+                        && viewObj instanceof View
+                        && mNavBarBgFirstInvalidateDone.compareAndSet(false, true)) {
+                    ((View) viewObj).postInvalidate();
+                }
+            }
+        }
         if (pkg == null || pkg.isEmpty()) return;
 
         boolean nightMode = isNightMode(navBar);
